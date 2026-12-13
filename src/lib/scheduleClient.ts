@@ -22,8 +22,10 @@ export interface ScheduleTarget {
     config?: Record<string, any>
     /** 执行这个任务用的智能体预设 id（空 = 跟随目标对话；'__normal__' = 普通对话，不带预设） */
     agentPresetId?: string
+    agentPresetName?: string
     /** 快捷：'normal' 表示普通对话（不开智能体模式） */
     agentMode?: 'agent' | 'normal'
+    sandboxMode?: 'safe' | 'workspace' | 'trusted'
   }
   title?: string
 }
@@ -44,6 +46,17 @@ export interface SchedulePending {
   target: ScheduleTarget
 }
 
+export interface ScheduleExecution {
+  taskId: string
+  scheduledAt: string
+  chatId?: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  startedAt: string
+  endedAt?: string
+  summary?: string
+  error?: string
+}
+
 export interface ScheduleTask {
   id: string
   title: string
@@ -56,6 +69,9 @@ export interface ScheduleTask {
   updatedAt: string
   lastDelivery?: ScheduleReceipt
   deliveryHistory: ScheduleReceipt[]
+  createdByChatId?: string
+  involvedChatIds?: string[]
+  execution?: ScheduleExecution | null
   pending?: SchedulePending | null
   /** 主进程 decorateTask 加的展示字段（本地化时间 / 规则描述） */
   scheduledAtLocal?: string
@@ -80,6 +96,7 @@ export interface ScheduleCreateInput {
   prompt: string
   timing: ScheduleTiming
   target: ScheduleTarget
+  createdByChatId?: string
 }
 
 export interface ScheduleEditInput {

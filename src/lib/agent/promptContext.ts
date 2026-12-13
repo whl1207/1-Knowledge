@@ -354,6 +354,30 @@ export function assembleAgentSystemPrompt(input: AssembleAgentPromptInput): Asse
 
   if (input.mcpContext) systemPrompt += input.mcpContext
   if (input.extraAppend) systemPrompt = `${systemPrompt}\n\n${input.extraAppend}`
+  // 固定策略段：只写规则，不写当前目标/计划的完整状态。状态由 get_goal / 历史提供，
+  // 这样每轮前缀稳定，压缩后也不会因为重复状态块而膨胀。
+  const policy: string[] = []
+  if (tools.includes('get_goal') || tools.includes('update_goal') || tools.includes('create_goal')) {
+    policy.push([
+      '[goal_policy]',
+      'create_goal 可从当前人类请求推断目标意图；普通一次问答不要创建目标。',
+      '恢复或分叉后 active goal 默认 disarmed，只有人类明确要求继续时才用 update_goal resume 重新武装。',
+      '只有目标真正达成才 complete；同一阻塞条件持续至少 3 个 goal round 才 blocked，并在 blocked_reason 写具体原因。',
+      '单轮 step 上限只结束本轮，不代表目标失败。',
+      '目标状态以 get_goal 的紧凑结果为准；不要把完整目标状态反复当作对话内容。',
+      '[/goal_policy]',
+    ].join('\n'))
+  }
+  if (tools.includes('update_plan') || tools.includes('exit_plan_mode')) {
+    policy.push([
+      '[plan_policy]',
+      '计划正文只写在 update_plan / exit_plan_mode 的参数与结果里，不要在每轮重复整份计划。',
+      '计划模式是执行前的审查阶段；批准后再开始改动，用户要求继续完善时按反馈修订。',
+      '计划状态与计划正文都由工具/历史恢复，不另造第二份上下文状态。',
+      '[/plan_policy]',
+    ].join('\n'))
+  }
+  if (policy.length) systemPrompt = [systemPrompt, ...policy].filter(Boolean).join('\n\n')
   if (unresolvedSkills.length > 0) {
     console.warn('[promptContext] 预设勾选的技能未匹配到（技能目录变更或技能改名后需重新勾选）：', unresolvedSkills.join('、'))
   }

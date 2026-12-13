@@ -2876,6 +2876,28 @@ function convertToMarkdown(data: any[]): string {
 // 兼容带引号的字段（内含逗号/换行、转义引号 ""）、CRLF 行尾、BOM，
 // 以及中文 Windows 常见的 GBK/GB2312 编码（Excel 导出 CSV 默认编码）。
 // 单元格中的竖线转义为 \|，单元格内换行折叠为空格，保证生成的 Markdown 表格始终结构完整。
+/** 文本文件解码：BOM → UTF-8 → GBK 回退。Windows 中文环境常见 GBK 文本。 */
+function decodeTextBuffer(buf: Buffer): string {
+  if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
+    return new TextDecoder('utf-8').decode(asUint8(buf.subarray(3)))
+  }
+  if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {
+    return new TextDecoder('utf-16le').decode(asUint8(buf.subarray(2)))
+  }
+  if (buf.length >= 2 && buf[0] === 0xFE && buf[1] === 0xFF) {
+    return new TextDecoder('utf-16be').decode(asUint8(buf.subarray(2)))
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(asUint8(buf))
+  } catch {
+    return new TextDecoder('gbk').decode(asUint8(buf))
+  }
+}
+
+function readTextFileDecoded(filePath: string): string {
+  return decodeTextBuffer(fs.readFileSync(filePath))
+}
+
 function decodeCsvBuffer(buf: Buffer): string {
   if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
     return new TextDecoder('utf-8').decode(asUint8(buf.subarray(3))); // 去 UTF-8 BOM
@@ -3243,8 +3265,7 @@ ipcMain.handle('readFile', async (event, filePath) => {
   
   if (fileExtension == ".md" || fileExtension == "" || fileExtension == ".kb") {
     try {
-      const fileContent = fs.readFileSync(filePath, 'utf-8');
-      return fileContent;
+      return readTextFileDecoded(filePath);
     } catch (error: any) {
       return `Error reading file: ${error.message}`;
     }
@@ -3281,33 +3302,31 @@ ipcMain.handle('readFile', async (event, filePath) => {
   } else if (fileExtension == ".html" || fileExtension == ".htm") {
     try {
       // 返回原始 HTML 内容（源码编辑视图需要完整代码；浏览视图通过 iframe 加载原始文件，不依赖此处文本）
-      return fs.readFileSync(filePath, 'utf-8');
+      return readTextFileDecoded(filePath);
     } catch (error: any) {
       return `Error reading HTML file: ${error.message}`;
     }
   } else if (fileExtension == ".js" || fileExtension == ".javascript") {
     try {
-      const jsContent = fs.readFileSync(filePath, 'utf-8');
-      return jsContent;
+      return readTextFileDecoded(filePath);
     } catch (error: any) {
       return `Error reading JavaScript file: ${error.message}`;
     }
   } else if (fileExtension == ".py" || fileExtension == ".python") {
     try {
-      const pyContent = fs.readFileSync(filePath, 'utf-8');
-      return pyContent;
+      return readTextFileDecoded(filePath);
     } catch (error: any) {
       return `Error reading Python file: ${error.message}`;
     }
   } else if (fileExtension == ".txt") {
     try {
-      return fs.readFileSync(filePath, 'utf-8');
+      return readTextFileDecoded(filePath);
     } catch (error: any) {
       return `Error reading text file: ${error.message}`;
     }
   } else if (fileExtension == ".json") {
     try {
-      const jsonContent = fs.readFileSync(filePath, 'utf-8');
+      const jsonContent = readTextFileDecoded(filePath);
       try {
         const parsed = JSON.parse(jsonContent);
         return JSON.stringify(parsed, null, 2);
@@ -3329,8 +3348,7 @@ ipcMain.handle('readFile', async (event, filePath) => {
     return `[媒体文件 - 不读取内容]`;
   } else {
     try {
-      const fileContent = fs.readFileSync(filePath, 'utf-8');
-      return `${fileContent}`;
+      return readTextFileDecoded(filePath);
     } catch (error: any) {
       return `不支持的文件格式：${fileExtension}\n错误信息：${error.message}`;
     }

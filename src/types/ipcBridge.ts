@@ -155,6 +155,8 @@ export interface AikmDshApi {
       error?: string
     }>
     unwatch(): Promise<{ ok: boolean }>
+    /** 同步允许 MCP 的预设与工作区快照（不含密钥） */
+    sync(payload: { presets: unknown[]; workspaces?: unknown[]; settings?: { sandboxMode?: string; generalMaxSteps?: number } }): Promise<{ ok: boolean; count: number }>
     onChanged(cb: (payload: { dir: string; paths: string[] }) => void): () => void
   }
   collab: {

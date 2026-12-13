@@ -320,6 +320,11 @@ class AgentBridge {
     return this.sessions.get(id)
   }
 
+  /** 外部挂接（如 MCP 会话镜像）恢复后手动触发一次投影通知。 */
+  refresh(id: string): void {
+    this.notify(String(id || ''))
+  }
+
   list(): AgentSessionView[] {
     return Array.from(this.sessions.values())
   }

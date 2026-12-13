@@ -255,6 +255,13 @@
               </span>
             </div>
             <div class="cfg-row">
+              <label>{{ store.locales === 'en' ? 'MCP' : 'MCP' }}</label>
+              <label class="exec-config-check" :title="store.locales === 'en' ? 'Allow external frameworks to call this preset through the built-in Agent MCP endpoint' : '允许外部框架通过内置 Agent MCP 调用此预设'">
+                <input type="checkbox" v-model="selected.mcpEnabled" @change="syncAgentMcpPresets({ allowEmpty: true })" />
+                <span>{{ store.locales === 'en' ? 'Allow agent_run with this preset' : '允许 Agent MCP 使用此预设' }}</span>
+              </label>
+            </div>
+            <div class="cfg-row">
               <label>{{ store.locales === 'en' ? 'Temp' : '温度' }}</label>
               <input type="range" v-model.number="selected.temperature" min="0" max="2" step="0.1" style="flex:1;" />
               <span style="font-size:10px;min-width:24px;text-align:right;">{{ selected.temperature }}</span>
@@ -714,10 +721,12 @@ import { FOLLOW_DEFAULT_LLM, deepSeekStyleOf, normalizeLlmTypeList, presetFollow
 import { getPlatform, hasCapability } from '@/platform'
 import { aikmDsh } from '@/lib/aikmIpc'
 import { buildAgentPythonFile } from '@/shared/agentPythonExport'
+import { syncAgentMcpPresets, useAgentPresetMcpSync } from '@/composables/useAgentPresetMcpSync'
 import { useTallLayout } from '@/composables/useTallLayout'
 import { useMobileBackScreen } from '@/composables/useBackLayer'
 
 const store = usestore()
+useAgentPresetMcpSync()
 
 // 细长窗口（高宽比 > 16:9，如手机竖屏）：预设列表与编辑区不再并排（并排会把编辑区挤到只剩
 // 一两百像素），而是各占满整屏互相切换（与设置导航 / 知识管理文件树 / MCP 设置同一套做法）。
@@ -815,6 +824,8 @@ interface AgentPreset {
   name: string
   /** 是否为出厂内置预设（代码智能体 / 办公智能体）：不可删除 */
   builtin?: boolean
+  /** 允许该预设通过内置 Agent MCP（agent_run）被外部框架调用 */
+  mcpEnabled?: boolean
   /** 预设标签（用于按名称/标签搜索） */
   tags: string[]
   llmType: string

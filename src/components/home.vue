@@ -69,20 +69,23 @@
               class="chat-group-head"
               :class="{ collapsed: element.collapsed }"
               :data-workspace="element.head.workspace"
-              :draggable="chatOrderMode === 'workspace' && !element.head.noWorkspace"
-              @dragstart.stop="!element.head.noWorkspace && onWorkspaceDragStart(element.head.workspace, $event)"
+              :draggable="chatOrderMode === 'workspace' && !element.head.noWorkspace && !element.head.mcpGroup"
+              @dragstart.stop="!element.head.noWorkspace && !element.head.mcpGroup && onWorkspaceDragStart(element.head.workspace, $event)"
               @dragover.prevent.stop
-              @drop.stop="!element.head.noWorkspace && onWorkspaceDrop(element.head.workspace)"
+              @drop.stop="!element.head.noWorkspace && !element.head.mcpGroup && onWorkspaceDrop(element.head.workspace)"
               @dragend.stop="draggingWorkspace = ''"
-              :title="(element.head.noWorkspace ? (store.locales == 'zh' ? '未选择工作区' : 'No workspace') : element.head.workspace) + (store.locales == 'zh' ? ' · 点击折叠/展开' : ' · click to collapse/expand')"
+              :title="(element.head.mcpGroup
+                ? (store.locales == 'zh' ? 'MCP 调用会话' : 'MCP sessions')
+                : (element.head.noWorkspace ? (store.locales == 'zh' ? '未选择工作区' : 'No workspace') : element.head.workspace))
+                + (store.locales == 'zh' ? ' · 点击折叠/展开' : ' · click to collapse/expand')"
               @click="toggleWorkspaceCollapsed(element.head.workspace)"
-              @contextmenu.prevent.stop="!element.head.noWorkspace && onChatNavContextMenu($event, null, element.head.workspace)"
+              @contextmenu.prevent.stop="!element.head.noWorkspace && !element.head.mcpGroup && onChatNavContextMenu($event, null, element.head.workspace)"
             >
               <i class="fa" :class="element.collapsed ? 'fa-folder-o' : 'fa-folder-open-o'"></i>
               <span class="chat-group-name">{{ element.head.label }}</span>
               <!-- 在该工作区下新建对话：分组头右侧的 +（消息数量后面） -->
               <span
-                v-if="!element.head.noWorkspace"
+                v-if="!element.head.noWorkspace && !element.head.mcpGroup"
                 class="chat-group-add"
                 :title="store.locales == 'zh'
                   ? `在「${element.head.label}」工作区新建对话`
@@ -2076,6 +2079,7 @@ import {
 } from '@/shared/stepDisplay'
 import { useChatModels } from '@/composables/useChatModels'
 import { usePendingQueue, type PendingQueueItem } from '@/composables/usePendingQueue'
+import { useAgentPresetMcpSync } from '@/composables/useAgentPresetMcpSync'
 import { useAgentRun } from '@/composables/useAgentRun'
 import { useBackLayer } from '@/composables/useBackLayer'
 import { BACK_ORDER } from '@/platform/backLayers'
@@ -2100,6 +2104,8 @@ import { isReadFailureText, readFailureReason } from '@/shared/readText'
 import { readChatModeSettings, CHAT_MODE_DEFS } from '@/shared/chatModes'
 
 const store = usestore()
+// 把允许 MCP 的预设快照同步给主进程（agent_run 用 preset_id 选择）
+useAgentPresetMcpSync()
 
 /**
  * 还没有任何可用模型来源 → 输入框上方给一条「去配置模型」提示。
@@ -3130,13 +3136,15 @@ interface ChatListEntry {
   chat: Chat
   originalIndex: number
   /** 分组头信息（仅分组模式、且仅每组第一条有） */
-  head?: { workspace: string; label: string; noWorkspace?: boolean }
+  head?: { workspace: string; label: string; noWorkspace?: boolean; mcpGroup?: boolean }
   /** 该工作区分组是否已折叠（分组头可见、会话隐藏） */
   collapsed?: boolean
 }
 
 /** 无工作区分组的虚拟 key（只用于折叠状态，不会被当成真实路径）。 */
 const NO_WORKSPACE_GROUP = '__no_workspace__'
+/** MCP 外部运行会话的虚拟分组（只用于折叠状态，不会被当成工作区路径）。 */
+const MCP_GROUP_KEY = '__mcp_sessions__'
 
 const chatListEntries = computed<ChatListEntry[]>({
   get: () => {
@@ -3155,8 +3163,11 @@ const chatListEntries = computed<ChatListEntry[]>({
 
     // 分组模式：搜索时先筛掉不匹配的聊天，空分组自然消失
     const visible = searchQuery.value.trim() ? flat.filter((it) => isChatMatched(it.chat)) : flat
+    // MCP 外部运行单独成组，不再散落在各工作区 / 无工作区里。
+    const mcpItems = visible.filter((it) => it.chat.mcpOrigin === true)
+    const workspaceItems = visible.filter((it) => it.chat.mcpOrigin !== true)
     const groups = groupByWorkspace(
-      visible,
+      workspaceItems,
       (it) => readChatWorkspace(it.chat, store.root),
       {
         emptyLabel: store.locales == 'zh' ? '未选择工作区' : 'No workspace',
@@ -3166,6 +3177,20 @@ const chatListEntries = computed<ChatListEntry[]>({
       },
     )
     const out: ChatListEntry[] = []
+    if (mcpItems.length) {
+      const mcpCollapsed = collapsedWorkspaces.value.has(MCP_GROUP_KEY)
+      mcpItems.forEach((it, i) => {
+        out.push({
+          ...asEntry(it),
+          head: i === 0 ? {
+            workspace: MCP_GROUP_KEY,
+            label: 'MCP',
+            mcpGroup: true,
+          } : undefined,
+          collapsed: mcpCollapsed,
+        })
+      })
+    }
     for (const g of groups) {
       // 无工作区的聊天也作为一个可折叠分组；用虚拟 key 存折叠状态，绝不传给工作区选择器。
       const groupKey = g.workspace || NO_WORKSPACE_GROUP
@@ -5376,6 +5401,20 @@ const handleScroll = () => {
   }
 }
 
+/**
+ * 打开会话后锁定到最新消息。
+ * 只做一次 nextTick 不够：Markdown / 字体 / 图片 / 折叠步骤会在随后几帧继续撑高内容，
+ * 先设的 scrollTop 就会停在中途。这里跨几帧重复对齐，直到布局稳定。
+ */
+const settleChatScrollToBottom = async () => {
+  for (let i = 0; i < 6; i++) {
+    await nextTick()
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    if (messageContainer.value) messageContainer.value.scrollTop = messageContainer.value.scrollHeight
+    await new Promise<void>((resolve) => setTimeout(resolve, 35))
+  }
+}
+
 // 自动滚动到底部（低频调用：切换消息/发送等）
 const scrollToBottom = () => {
   if (!messageContainer.value || !autoScrollEnabled.value) return
@@ -6564,6 +6603,11 @@ const deliverScheduledItem = async (item: SchedulePendingItem) => {
   const p = item.pending
   const tpl: any = p.target.chatTemplate
   let chatId = p.target.chatId || ''
+  // new_chat_once 的目标聊天已被删除：清空旧绑定，重新走“新建并复用”，
+  // 不把任务永远卡在一个不存在的 chatId 上。
+  if (chatId && !chats.value.some((c: any) => String(c?.id) === chatId)) {
+    if (p.target.kind === 'new_chat_once') chatId = ''
+  }
   if (!chatId) {
     // new_chat_once / new_chat：新建对话（可套用创建时快照的模型配置 / 工作区 / 智能体）
     const created: any = createNewChatData()
@@ -7434,7 +7478,7 @@ const getLinkedFileName = (path: string): string => {
 // 当前已选 Agent 预设名称
 const getAgentPresetName = (): string => {
   const preset = store.agentPresets.find((c: any) => c.id === currentChat.value.config.presetId)
-  return preset?.name || (store.locales=='zh' ? '未命名' : 'Unnamed')
+  return preset?.name || currentChat.value?.mcpPresetName || (store.locales=='zh' ? '未命名' : 'Unnamed')
 }
 
 // 点击模式下拉框：切换模式并触发对应的子项选择（知识库/工作流/技能/Agent 预设）
@@ -7970,8 +8014,11 @@ const setStep = (step: string, icon: string, stepClass: string) => {
 
 const saveChats = () => {
   // P1 起只提交已加载正文的聊天；索引里的懒加载项不会用空 messages 覆盖磁盘。
-  // 尾部窗口对象可以提交：主进程会按窗口增量追加，不会覆盖完整日志。
-  const loaded = chats.value.filter((chat: any) => chat && chat._lazy !== true)
+  // MCP 运行中由主进程掌管写入；运行结束后允许渲染层把实时投影出的
+  // executionUnits / tokenStats 落盘（否则刷新后只剩最终正文，丢失步骤与统计）。
+  const loaded = chats.value.filter((chat: any) =>
+    chat && chat._lazy !== true && (chat.mcpOrigin !== true || chat.isGenerating !== true)
+  )
   if (loaded.length) scheduleChatArchiveSave(loaded)
   localStorage.setItem('ai-chats-index', String(currentChatIndex.value))
 }
@@ -7979,7 +8026,9 @@ const saveChats = () => {
 /** 关窗 / 刷新前的尽力保存：用 send 不等回包，进程退出时也能送到主进程 */
 const onBeforeUnloadChatArchive = () => {
   flushChatDraft()
-  const loaded = chats.value.filter((chat: any) => chat && chat._lazy !== true)
+  const loaded = chats.value.filter((chat: any) =>
+    chat && chat._lazy !== true && (chat.mcpOrigin !== true || chat.isGenerating !== true)
+  )
   if (loaded.length) flushChatArchiveSync(loaded)
 }
 
@@ -8019,7 +8068,10 @@ let unsubChatsChanged: (() => void) | null = null
 const onChatsChangedRemote = async () => {
   try {
     const incoming: any[] = (await loadChatArchive()).chats || []
-    const busy = globalExecutionState.value.isExecuting || currentChat.value?.isGenerating === true
+    // MCP 会话是主进程只读写入：即使它仍标 isGenerating，也要用最新存档刷新，
+    // 否则本端会一直停留在“只有用户任务、没有回复”的旧快照。
+    const busy = currentChat.value?.mcpOrigin !== true
+      && (globalExecutionState.value.isExecuting || currentChat.value?.isGenerating === true)
     if (!busy) {
       if (Array.isArray(incoming) && incoming.length) {
         await loadChatsFromStorage()
@@ -8152,8 +8204,7 @@ const loadChatsFromStorage = async () => {
       expandedHistory.value = {}
       autoScrollEnabled.value = true
       isUserScrolling.value = false
-      await nextTick()
-      if (messageContainer.value) messageContainer.value.scrollTop = messageContainer.value.scrollHeight
+      await settleChatScrollToBottom()
       // 输出上限迁移只做一次：之后用户手动改回 16000 也不再被抬上去
       let maxTokensMigrated = false
       try { maxTokensMigrated = localStorage.getItem(MAX_TOKENS_MIGRATION_KEY) === '1' } catch { /* 隐私模式忽略 */ }
@@ -8271,7 +8322,9 @@ const loadChatsFromStorage = async () => {
 
           // 应用重启后，技能/工作流的执行循环已死，把“执行中”标记为已中断；
           // 同步复位聊天级生成态（isGenerating/activeRequestId），避免重启后该聊天仍锁死/转圈无法发送
-          if (msg.isExecuting && (msg.executionType === 'skill' || msg.executionType === 'workflow')) {
+          // MCP 会话的 assistant 占位是在运行中实时投影的，不能被“应用重启迁移”
+          // 误判成已中断（否则 MCP 任务一开始就显示“执行已中断”并停止镜像）。
+          if (msg.isExecuting && chat.mcpOrigin !== true && (msg.executionType === 'skill' || msg.executionType === 'workflow')) {
             msg.isExecuting = false
             msg.streaming = false
             chat.isGenerating = false
@@ -8397,7 +8450,11 @@ const createNewChat = async (workspace?: string) => {
 const switchChat = async (index: number) => {
   currentUploads.value = []
   
-  if (currentChatIndex.value === index) return
+  if (currentChatIndex.value === index) {
+    // 已经是当前会话也要重新对齐：从别的模块回到 Home 时消息容器可能刚重建。
+    await settleChatScrollToBottom()
+    return
+  }
 
   // 右侧栏有正在编辑的文件标签：先处理未保存内容（保存 / 不保存 / 取消）。
   // 切聊天会卸载侧栏组件，不拦一下会把编辑器的改动直接丢掉。
@@ -8457,8 +8514,7 @@ const switchChat = async (index: number) => {
   reconcileAgentRuns()
 
   // 等折叠后的消息完成布局，再锁定到最底部（与 DSH 打开会话的行为一致）。
-  await nextTick()
-  if (messageContainer.value) messageContainer.value.scrollTop = messageContainer.value.scrollHeight
+  await settleChatScrollToBottom()
 }
 
 const deleteChat = async (index: number) => {
@@ -8479,6 +8535,14 @@ const deleteChat = async (index: number) => {
   
   // 删除前取消该聊天仍执行中的智能体会话（避免主进程遗留孤儿 agent）
   const deletingChat = chats.value[index]
+  // MCP 会话的写盘权在主进程；运行中删除会被主进程收尾时重新写回，
+  // 表现为“删了又出现”。先等它完成（或停止）再删。
+  if (deletingChat?.mcpOrigin === true && deletingChat.isGenerating === true) {
+    ElMessage.warning(store.locales == 'zh'
+      ? 'MCP 会话仍在运行，请等待完成或停止后再删除'
+      : 'This MCP session is still running. Wait for it to finish or stop it before deleting.')
+    return
+  }
   if (deletingChat && (deletingChat.messages || []).some(
     (m: any) => m?.role === 'assistant' && m?.executionType === 'skill' && m?.isExecuting
   )) {
@@ -8524,12 +8588,21 @@ const deleteChatFromSidebarMenu = async () => {
  * 归档 / 取消归档（对齐 DSH 的 session 归档）：只改列表可见性，**不删除任何消息**。
  * 归档后如果当前打开的就是它，内容仍留在这里；切走再想回来，先在右键菜单打开「显示已归档的聊天」。
  */
-const archiveChatFromSidebarMenu = () => {
+const archiveChatFromSidebarMenu = async () => {
   const index = chatNavMenuChatIndex.value
   if (index === null) return
-  const chat = chats.value[index]
+  let chat: any = chats.value[index]
   hideChatNavMenu()
   if (!chat) return
+  if (chat.mcpOrigin === true && chat.isGenerating === true) {
+    ElMessage.warning(store.locales == 'zh'
+      ? 'MCP 会话仍在运行，请等待完成或停止后再归档'
+      : 'This MCP session is still running. Wait for it to finish or stop it before archiving.')
+    return
+  }
+  // 索引项只有摘要（_lazy）时 saveChats 会跳过它，归档就写不进磁盘；
+  // MCP 会话默认就是懒加载项，所以先补全再改 archived。
+  if (chat._lazy === true) chat = await hydrateChat(chat)
   const nextArchived = !chat.archived
   if (nextArchived) chat.archived = true
   else delete chat.archived
@@ -9376,6 +9449,64 @@ const {
     globalExecutionState.value.stepIndicatorClass = ''
   },
 })
+
+// ==================== MCP 会话实时镜像 ====================
+// MCP 运行在主进程，不经过 Home 的发送路径；打开 MCP 会话时挂到 agentBridge，
+// 复用普通智能体的步骤投影（思考/工具/正文）实时刷新，而不是等最终回复。
+// 记录“挂到哪个 chat 对象”而不只是 chatId：chats-changed 会替换数组对象，
+// 只按 id 去重会让镜像继续更新旧对象，新打开/新渲染的 MCP 会话看不到步骤。
+const mcpMirrorAttached = new Map<string, { chat: any; viewId: string }>()
+const attachOneMcpMirror = async (chat: any) => {
+  // 索引里的 MCP 会话是懒加载项：必须先补齐正文，否则 attach 后的步骤/统计
+  // 会被 saveChats 的 _lazy 过滤跳过，刷新后又只剩最终正文。
+  if (chat?._lazy === true) {
+    chat = await hydrateChat(chat)
+  }
+  const viewId = String(chat?.agentSessionId || '')
+  if (!chat?.mcpOrigin || !viewId || chat.isGenerating === false) return
+  const attached = mcpMirrorAttached.get(String(chat.id))
+  if (attached && attached.chat === chat && attached.viewId === viewId) return
+  let assistant: any = [...(chat.messages || [])].reverse().find((m: any) => m?.role === 'assistant')
+  if (!assistant) {
+    assistant = { role: 'assistant', content: '', timestamp: Date.now(), isExecuting: true, streaming: false, executionType: 'skill' }
+    chat.messages = [...(chat.messages || []), assistant]
+  }
+  assistant.agentViewId = viewId
+  mcpMirrorAttached.set(String(chat.id), { chat, viewId })
+  try {
+    const view = await agentBridge.restore(viewId)
+    if (!view || (view.status !== 'running' && view.status !== 'stopping')) {
+      // 主进程可能还没创建完：稍后重试；已结束则不要挂镜像，
+      // 否则 useAgentRun 会把“没有 running 事件的 idle”误收口成执行中断。
+      mcpMirrorAttached.delete(String(chat.id))
+      if (chat.isGenerating === true) setTimeout(() => { void attachAllMcpMirrors() }, 500)
+      return
+    }
+    attachAgentToChat(viewId, assistant, chat)
+    agentBridge.refresh(viewId)
+  } catch (e) {
+    mcpMirrorAttached.delete(String(chat.id))
+    console.warn('[home] attach MCP mirror failed:', e)
+  }
+}
+const attachAllMcpMirrors = async () => {
+  for (const chat of (chats.value || []) as any[]) {
+    if (chat?.mcpOrigin === true && chat.isGenerating !== true) mcpMirrorAttached.delete(String(chat.id))
+  }
+  const running = (chats.value || []).filter((c: any) => c?.mcpOrigin === true && c?.isGenerating === true)
+  // 并行挂接：同时开多个 MCP 时，串行 hydrate 会让后面的会话迟迟没有步骤。
+  await Promise.all(running.map((chat) => attachOneMcpMirror(chat)))
+}
+watch(
+  () => (chats.value || [])
+    .filter((c: any) => c?.mcpOrigin === true)
+    .map((c: any) => `${c.id}:${c.isGenerating ? 1 : 0}:${c._lazy ? 1 : 0}`)
+    .join('|'),
+  () => { void attachAllMcpMirrors() },
+  { immediate: true },
+)
+// chats-changed 会用新数组/新对象替换会话；只比较 id 不会触发，这里补一层对象引用监听。
+watch(() => chats.value, () => { void attachAllMcpMirrors() }, { flush: 'post' })
 
 /** Agent 预设模式发送：已迁移到 agent 循环 + 统一工具注册表（useAgentRun.handleAgentPresetMode）。
  *   systemPrompt = 预设提示（角色 + 知识库能力说明），能力槽 → 工具白名单，

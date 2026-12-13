@@ -85,6 +85,17 @@ const WEEK = computed(() => (zh()
 
 const statusText = (s: string) => (s === 'active' ? T('已开启', 'Active') : s === 'paused' ? T('已暂停', 'Paused') : T('已结束', 'Ended'))
 
+const executionText = (s?: string) => {
+  switch (s) {
+    case 'queued': return T('待执行', 'Queued')
+    case 'running': return T('执行中', 'Running')
+    case 'completed': return T('已完成', 'Completed')
+    case 'failed': return T('执行失败', 'Failed')
+    case 'cancelled': return T('已取消', 'Cancelled')
+    default: return ''
+  }
+}
+
 const fmtTime = (iso?: string) => {
   if (!iso) return '—'
   const d = new Date(iso)
@@ -200,12 +211,15 @@ async function submit() {
   const chat = props.currentChat || {}
   // 执行这个任务的智能体：跟随目标对话 / 普通对话 / 指定 Agent 预设
   const agentChoice = String(form.agentPresetId || '')
+  const agentPreset = store.agentPresets?.find?.((p: any) => String(p?.id) === agentChoice)
   const chatTemplate: any = {
     workspace: chat.workspace || '',
     noWorkspace: !chat.workspace,
     config: chat.config ? JSON.parse(JSON.stringify(chat.config)) : undefined,
     ...(agentChoice === '__normal__' ? { agentMode: 'normal' } : {}),
     ...(agentChoice && agentChoice !== '__normal__' ? { agentPresetId: agentChoice } : {}),
+    ...(agentPreset?.name ? { agentPresetName: String(agentPreset.name) } : {}),
+    ...(store.pythonSandbox ? { sandboxMode: store.pythonSandbox } : {}),
   }
   const target: any = form.targetKind === 'chat'
     ? { kind: 'chat', chatId: props.currentChatId || '', chatTemplate }
@@ -222,7 +236,7 @@ async function submit() {
   try {
     const res = editingId.value
       ? await editSchedule({ id: editingId.value, action: 'update', patch: { title: form.title.trim(), prompt: form.prompt.trim(), timing, target } })
-      : await createSchedule({ title: form.title.trim(), prompt: form.prompt.trim(), timing, target })
+      : await createSchedule({ title: form.title.trim(), prompt: form.prompt.trim(), timing, target, createdByChatId: props.currentChatId })
     if (!res.ok) {
       ElMessage.error(res.message || T('保存失败', 'Save failed'))
       return
@@ -375,8 +389,13 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
               <span class="tag">{{ task.scheduleText }}</span>
               <span class="tag">{{ T('下次', 'Next') }} {{ fmtTime(task.scheduledAt) }}</span>
               <span class="tag" :class="'badge-' + task.status">{{ statusText(task.status) }}</span>
-              <span class="tag">
-                {{ task.target.kind === 'chat' ? T('当前对话', 'chat') : task.target.kind === 'new_chat_once' ? T('新建并复用', 'new (reuse)') : T('每次新建', 'new each') }}
+              <span v-if="task.execution" class="tag exec-tag" :class="'exec-' + task.execution.status" :title="task.execution.error || task.execution.summary || ''">
+                {{ executionText(task.execution.status) }}
+              </span>
+              <span class="tag" :title="task.target.chatId || ''">
+                {{ task.target.kind === 'chat' ? T('复用对话', 'chat') : task.target.kind === 'new_chat_once' ? T('新建并复用', 'new (reuse)') : T('每次新建', 'new each') }}
+                <template v-if="task.target.chatTemplate?.agentPresetName"> · {{ task.target.chatTemplate.agentPresetName }}</template>
+                <template v-else-if="task.target.chatTemplate?.agentMode === 'normal'"> · {{ T('普通模式', 'normal') }}</template>
               </span>
             </div>
             <div class="task-prompt" :title="task.prompt">{{ task.prompt }}</div>
@@ -568,6 +587,9 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
 .s-dialog-body .s-area { height: auto; min-height: 48px; padding: 5px 11px; }
 .s-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .s-chip { display: flex; align-items: center; gap: 3px; font-size: 12px; }
+.exec-tag.exec-completed { color: #2f9e44; border-color: #2f9e44; }
+.exec-tag.exec-running, .exec-tag.exec-queued { color: #d97706; border-color: #d97706; }
+.exec-tag.exec-failed, .exec-tag.exec-cancelled { color: #dc2626; border-color: #dc2626; }
 .history-row { padding: 6px 0; border-bottom: 1px dashed var(--borderColor, #dcdfe6); }
 .history-time { font-size: 11px; opacity: .6; }
 .history-prompt { font-size: 12px; white-space: pre-wrap; }

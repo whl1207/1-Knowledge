@@ -79,6 +79,17 @@ function logPath(id: string): string {
 function sessionPath(id: string): string {
   return join(chatDir(id), 'session.jsonl') // 聊天 + 智能体共用的唯一物理日志
 }
+
+/** 供 MCP 外部智能体把 agent 日志绑定到 Home 会话的同一份文件。 */
+export function chatSessionPath(id: string): string {
+  return sessionPath(String(id))
+}
+
+/** 外部写入（MCP）后让主进程下次读取重新投影，避免 Home 拿到旧的只含任务的消息快照。 */
+export function invalidateChatCache(id: string): void {
+  stateCache.delete(String(id))
+  windowedSaves.delete(String(id))
+}
 function sessionIdFor(id: string, agentSessionId?: string | null): string {
   return String(agentSessionId || '').trim() || `chat:${id}`
 }

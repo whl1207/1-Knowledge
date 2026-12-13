@@ -28,6 +28,8 @@ import {
   editTask as editScheduledTask,
   listTasks as listScheduledTasks,
   viewTask as viewScheduledTask,
+  runTaskNow as runScheduledTaskNow,
+  taskHistory as scheduledTaskHistory,
 } from './schedule-service'
 import { wordToMarkdown } from './office/word-to-markdown'
 import {
@@ -2286,6 +2288,17 @@ async function updateGoal(input: any, ctx: ToolExecutionContext): Promise<ToolRe
   const text = typeof input?.goal === 'string' ? input.goal.trim() : (typeof input?.text === 'string' ? input.text.trim() : undefined)
   if (text !== undefined && !text) return { ok: false, error: 'goal 不能是空字符串（要清除目标请用 status="completed"）' }
   const maxRounds = input?.max_rounds ?? input?.maxRounds
+  const checkpointRaw = input?.checkpoint
+  const checkpoint = checkpointRaw && typeof checkpointRaw === 'object'
+    ? {
+        round: Number(checkpointRaw.round) || undefined,
+        done: Array.isArray(checkpointRaw.done) ? checkpointRaw.done.map(String) : undefined,
+        remaining: Array.isArray(checkpointRaw.remaining) ? checkpointRaw.remaining.map(String) : undefined,
+        next: checkpointRaw.next ? String(checkpointRaw.next) : undefined,
+        note: checkpointRaw.note ? String(checkpointRaw.note) : undefined,
+        at: Date.now(),
+      }
+    : undefined
   const blockedReasonRaw = input?.blocked_reason ?? input?.blockedReason
   const blockedReason = status === 'blocked'
     ? {
@@ -2300,6 +2313,7 @@ async function updateGoal(input: any, ctx: ToolExecutionContext): Promise<ToolRe
     ...(status === 'blocked' ? { armed: false, blockedReason } : {}),
     ...(status === 'active' ? { armed: true } : {}),
     ...(maxRounds !== undefined ? { maxRounds: Number(maxRounds) || current.maxRounds } : {}),
+    ...(checkpoint ? { checkpoint } : {}),
   })
   if (!goal) return { ok: false, error: '更新目标失败' }
   return {
@@ -4632,13 +4646,14 @@ async function resolveChatIdForSession(sessionId?: string): Promise<string> {
 /** 定时任务工具共用：把模型的 target 解析成服务层的 target */
 async function resolveScheduleTarget(raw: any, ctx: ToolExecutionContext): Promise<{ ok: true; target: any } | { ok: false; error: string }> {
   const kind = String(raw?.kind || 'this_chat')
+  const chatTemplate = raw?.chatTemplate && typeof raw.chatTemplate === 'object' ? raw.chatTemplate : undefined
   if (kind === 'this_chat' || kind === 'chat') {
     const chatId = await resolveChatIdForSession(ctx.sessionId)
     if (!chatId) return { ok: false, error: '找不到当前会话对应的聊天：请改用 target.kind = new_chat_once / new_chat' }
-    return { ok: true, target: { kind: 'chat', chatId } }
+    return { ok: true, target: { kind: 'chat', chatId, ...(chatTemplate ? { chatTemplate } : {}) } }
   }
   if (kind === 'new_chat_once' || kind === 'new_chat') {
-    return { ok: true, target: { kind, ...(raw?.title ? { title: String(raw.title) } : {}) } }
+    return { ok: true, target: { kind, ...(chatTemplate ? { chatTemplate } : {}), ...(raw?.title ? { title: String(raw.title) } : {}) } }
   }
   return { ok: false, error: 'target.kind 需要 this_chat / new_chat_once / new_chat' }
 }
@@ -4662,6 +4677,7 @@ async function scheduleCreateTool(input: any, ctx: ToolExecutionContext): Promis
     prompt: input?.prompt,
     timing: input?.timing,
     target: resolved.target,
+    createdByChatId: await resolveChatIdForSession(ctx.sessionId) || undefined,
   })
   if (!res.ok) return { ok: false, code: res.code, error: res.message }
   return { ok: true, value: decorateTask(res.task) }
@@ -4688,6 +4704,18 @@ async function scheduleViewTool(input: any): Promise<ToolResult> {
   const res = viewScheduledTask(String(input?.id || ''))
   if (!res.ok) return { ok: false, code: res.code, error: res.message }
   return { ok: true, value: decorateTask(res.task) }
+}
+
+async function scheduleRunTool(input: any): Promise<ToolResult> {
+  const res = await runScheduledTaskNow(String(input?.id || ''))
+  if (!res.ok) return { ok: false, code: res.code, error: res.message }
+  return { ok: true, value: { taskId: input?.id, pending: res.pending } }
+}
+
+async function scheduleHistoryTool(input: any): Promise<ToolResult> {
+  const res = scheduledTaskHistory(String(input?.id || ''), Number(input?.limit) || 50)
+  if (!res.ok) return { ok: false, code: res.code, error: res.message }
+  return { ok: true, value: { records: res.records } }
 }
 
 async function scheduleEditTool(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
@@ -4764,6 +4792,19 @@ export function registerCoreTools(): void {
               properties: {
                 kind: { type: 'string', enum: ['this_chat', 'new_chat_once', 'new_chat'] },
                 title: { type: 'string' },
+                chatTemplate: {
+                  type: 'object',
+                  description: '新建会话时套用的模板：workspace / noWorkspace / config / agentPresetId / agentMode / sandboxMode',
+                  properties: {
+                    workspace: { type: 'string' },
+                    noWorkspace: { type: 'boolean' },
+                    config: { type: 'object' },
+                    agentPresetId: { type: 'string' },
+                    agentPresetName: { type: 'string' },
+                    agentMode: { type: 'string', enum: ['agent', 'normal'] },
+                    sandboxMode: { type: 'string', enum: ['safe', 'workspace', 'trusted'] },
+                  },
+                },
               },
             },
           },
@@ -4789,6 +4830,27 @@ export function registerCoreTools(): void {
       inputSchema: {
         type: 'object',
         properties: { id: { type: 'string', description: '任务 id' } },
+        required: ['id'],
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('schedule_run', '立即投递一次定时任务（不移动下一次发生时刻）。', scheduleRunTool, {
+      inputSchema: {
+        type: 'object',
+        properties: { id: { type: 'string', description: '任务 id' } },
+        required: ['id'],
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('schedule_history', '查看定时任务的投递历史。', scheduleHistoryTool, {
+      inputSchema: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: '任务 id' },
+          limit: { type: 'integer', description: '1~200，默认 50' },
+        },
         required: ['id'],
       },
     }),
@@ -5236,6 +5298,17 @@ export function registerCoreTools(): void {
           },
           goal: { type: 'string', description: '可选：修订后的目标文本' },
           max_rounds: { type: 'number', description: '可选：新的轮次上限（1–256）' },
+          checkpoint: {
+            type: 'object',
+            description: '可选：本轮结束时的进度检查点；下一轮只带这个摘要，不重复完整历史',
+            properties: {
+              round: { type: 'number' },
+              done: { type: 'array', items: { type: 'string' }, description: '已完成的短条目' },
+              remaining: { type: 'array', items: { type: 'string' }, description: '剩余短条目' },
+              next: { type: 'string', description: '下一轮从哪里开始' },
+              note: { type: 'string', description: '注意事项/阻塞' },
+            },
+          },
         },
       },
     }),

@@ -2806,6 +2806,20 @@ export const usestore = defineStore('data', {
                     updatedAt: Date.now(),
                 })
             }
+            // Agent 控制（builtin-agent）：AI-KM 智能体作为 MCP 工具，供 DSH 等外部框架调用
+            if (!this.mcpServers.some(s => s && s.id === 'builtin-agent')) {
+                this.mcpServers.push({
+                    id: 'builtin-agent',
+                    name: 'Agent 控制',
+                    transport: 'stdio',
+                    builtin: true,
+                    autoConnect: true,
+                    enabled: true,
+                    timeoutMs: 600000,
+                    createdAt: Date.now(),
+                    updatedAt: Date.now(),
+                })
+            }
             // 智能体设计参考（builtin-agent-preset）：让「智能体设计师」自己读写预设
             // （读写在渲染层执行，详见 electron/main/agent-preset/agent-preset-service.ts）
             if (!this.mcpServers.some(s => s && s.id === 'builtin-agent-preset')) {
@@ -2851,6 +2865,27 @@ export const usestore = defineStore('data', {
                     createdAt: Date.now(),
                     updatedAt: Date.now(),
                 })
+            }
+            // 内置 MCP 的统一显示名（用户要的是“控制 / 设计”，不是内部服务名）。
+            // 只改 builtin 项；用户自建服务不受影响。
+            const builtinNames: Record<string, string> = {
+                'builtin-agent': 'Agent 控制',
+                'builtin-browser': '浏览器控制',
+                'builtin-office': 'Office 控制',
+                'builtin-drawio': '绘图控制',
+                'builtin-literature': '文献检索',
+                'builtin-postgres': 'PostgreSQL 查询',
+                'builtin-plugin-dev': '插件设计',
+                'builtin-agent-preset': '智能体设计',
+                'builtin-skill-dev': '技能设计',
+            }
+            for (const s of this.mcpServers) {
+                if (!s || s.builtin !== true) continue
+                const name = builtinNames[String(s.id)]
+                if (name && s.name !== name) {
+                    s.name = name
+                    s.updatedAt = Date.now()
+                }
             }
             this.saveMcpServers()
         },

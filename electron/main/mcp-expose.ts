@@ -27,6 +27,9 @@ import { logInfo } from './log'
 import { literatureService } from './literature/literature-service'
 import { postgresService } from './postgres/postgres-service'
 import { pluginDevService } from './plugin-dev/plugin-dev-service'
+import { agentPresetService } from './agent-preset/agent-preset-service'
+import { skillDevService } from './skill-dev/skill-dev-service'
+import { connectAgentMcpTransport, listAgentMcpToolNames } from './agent-mcp-service'
 
 export const MCP_EXPOSE_PORT = 43112
 
@@ -42,46 +45,67 @@ interface ExposeEndpoint {
 
 export const MCP_EXPOSE_ENDPOINTS: ExposeEndpoint[] = [
   {
-    id: 'builtin-office',
-    path: '/mcp/builtin-office',
-    name: 'Office Word 读写',
-    connect: (t) => officeService.connectTransport(t),
-    tools: () => officeService.listToolNames(),
+    id: 'builtin-agent',
+    path: '/mcp/builtin-agent',
+    name: 'Agent 控制',
+    connect: (t) => connectAgentMcpTransport(t),
+    tools: () => listAgentMcpToolNames(),
   },
   {
     id: 'builtin-browser',
     path: '/mcp/builtin-browser',
-    name: '浏览器 Agent',
+    name: '浏览器控制',
     connect: (t) => browserAgentService.connectTransport(t),
     tools: () => (browserAgentService.toolDefinitions() as any[]).map((t) => t.name),
   },
   {
+    id: 'builtin-office',
+    path: '/mcp/builtin-office',
+    name: 'Office 控制',
+    connect: (t) => officeService.connectTransport(t),
+    tools: () => officeService.listToolNames(),
+  },
+  {
     id: 'builtin-drawio',
     path: '/mcp/builtin-drawio',
-    name: 'drawio 图表',
+    name: '绘图控制',
     connect: (t) => drawioService.connectTransport(t),
     tools: () => drawioService.listToolNames(),
   },
   {
     id: 'builtin-literature',
     path: '/mcp/builtin-literature',
-    name: '学术文献检索',
+    name: '文献检索',
     connect: (t) => literatureService.connectTransport(t),
     tools: () => literatureService.listToolNames(),
   },
   {
     id: 'builtin-postgres',
     path: '/mcp/builtin-postgres',
-    name: 'PostgreSQL 只读查询',
+    name: 'PostgreSQL 查询',
     connect: (t) => postgresService.connectTransport(t),
     tools: () => postgresService.listToolNames(),
   },
   {
     id: 'builtin-plugin-dev',
     path: '/mcp/builtin-plugin-dev',
-    name: '插件开发参考',
+    name: '插件设计',
     connect: (t) => pluginDevService.connectTransport(t),
     tools: () => pluginDevService.listToolNames(),
+  },
+  {
+    id: 'builtin-agent-preset',
+    path: '/mcp/builtin-agent-preset',
+    name: '智能体设计',
+    connect: (t) => agentPresetService.connectTransport(t),
+    tools: () => agentPresetService.listToolNames(),
+  },
+  {
+    id: 'builtin-skill-dev',
+    path: '/mcp/builtin-skill-dev',
+    name: '技能设计',
+    connect: (t) => skillDevService.connectTransport(t),
+    tools: () => skillDevService.listToolNames(),
   },
 ]
 

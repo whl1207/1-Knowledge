@@ -7,6 +7,40 @@
 > 排版提示：加粗标记要留空格（写成 `**导出 Word 工具** 与…`），不要紧贴中文标点，否则 `**` 不会渲染。
 
 ---
+## 2026-12-13
+
+### 优化
+
+- **MCP 权限同步**：安全策略切到「完全访问」后会同步给 Agent 控制，新建 run 的 shell 直接执行；单次 run 也可用 `sandbox_mode` 指定权限。
+- **MCP 步数上限**：MCP 任务改用智能体预设的循环轮数（0 按 1000 步执行），不再固定为 60 步。
+- **MCP 运行时长**：单次 MCP 任务超时上限从 1 小时提高到 24 小时，长程目标不再固定在一小时被中断。
+- **自动化任务增强**：定时任务可携带智能体预设/工作区模板，目标会话校验归档与只读会话，并跟踪投递后的执行状态；新增 `schedule_run` / `schedule_history`。
+
+---
+## 2026-12-12
+
+### 新增
+
+- **Agent 控制 MCP**：AI-KM 智能体通过 MCP 暴露 `agent_run` / `agent_result` / `agent_status` / `agent_cancel`，可被 DSH 等外部框架当作子智能体调用。
+- **MCP 预设选择**：预设可开启「允许 Agent MCP 使用」，外部通过 `agent_presets` 查看并用 `preset_id` / `preset_name` 选择执行。
+- **MCP 实时会话**：Home 中的 MCP 会话会实时显示思考、工具调用和步骤，并在左侧独立折叠到 MCP 文件夹。
+- **MCP 工作区/标题**：`agent_workspaces` 可选择工作区，MCP 会话按普通聊天自动生成标题，并显示工作区与预设配置。
+- **MCP 子智能体运行时**：新增 `agent_start` / `agent_wait` / `agent_trace` / `agent_send` / `agent_answer` / `agent_list` / `agent_interrupt`，支持命名、父子树、容量、步骤监管、运行中引导、完成后继续、产物与校验结果。
+- **MCP 会话可见**：每次外部 MCP 智能体运行都会在 Home 生成“MCP · 任务”会话，保留任务与最终结果。
+- **浏览器 Space 控制**：新增 browser_space_status / browser_space_pause / browser_space_resume，Agent 可查询、暂停和恢复自己的浏览器 Space。
+- **浏览器脚本校验**：browser_run 新增 verify / assert，快照支持 viewport / full_page / subtree，脚本结束会汇总校验结果。
+- **内置 MCP 统一命名**：内置服务改为 Agent 控制 / 浏览器控制 / Office 控制 / 绘图控制 / 文献检索 / PostgreSQL 查询 / 插件设计 / 智能体设计 / 技能设计，并补齐智能体设计、技能设计端点。
+
+### 优化
+
+- **目标上下文**：目标轮次改为结构化短消息，只带目标、轮次、检查点和下一步；压缩后自动恢复当前目标与检查点，避免重复整段历史。
+- **计划上下文**：计划和目标策略改为固定短策略段；计划正文只保留在工具调用/结果与压缩恢复块中，不再重复注入完整计划。
+
+### 修复
+
+- **单轮步数上限提示**：撞到单 turn 步数上限时弹出明确提示；有目标时当前轮收口、下一轮继续，不再静默停止。
+
+---
 ## 2026-12-11
 
 ### 新增

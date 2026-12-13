@@ -298,6 +298,15 @@ export interface AgentGoal {
   armed?: boolean
   /** blocked 状态下给用户/模型看的原因 */
   blockedReason?: { code: string; message: string }
+  /** 最近一次目标检查点：只保留进度摘要，不重复完整历史。 */
+  checkpoint?: {
+    round?: number
+    done?: string[]
+    remaining?: string[]
+    next?: string
+    note?: string
+    at: number
+  }
   createdAt: number
   updatedAt: number
 }
@@ -402,7 +411,7 @@ export interface AgentEventMap {
    * - `truncated-giveup`：连续截断达到上限，停止续跑（任务可能未完成，需要用户干预）；
    * - `truncated-tool-calls`：带工具调用的一步被截断，本步所有调用均未派发，已提示模型缩小提交量。
    */
-  'agent/notice': { kind: 'truncated-continue' | 'truncated-giveup' | 'truncated-tool-calls' | 'image-unsupported' | 'tool-call-recovered' | 'goal-rounds' | 'goal-stopped'; message: string }
+  'agent/notice': { kind: 'truncated-continue' | 'truncated-giveup' | 'truncated-tool-calls' | 'image-unsupported' | 'tool-call-recovered' | 'goal-rounds' | 'goal-stopped' | 'step-limit'; message: string }
   'agent/error': { message: string }
 }
 

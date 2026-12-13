@@ -327,6 +327,11 @@ export interface Chat {
     tokensBefore?: number
   }
   messages: ChatMessage[]
+  /** 来自外部 MCP 的智能体运行（Home 列表可据此加来源标识）。 */
+  mcpRunId?: string
+  mcpPresetId?: string
+  mcpPresetName?: string
+  mcpOrigin?: boolean
   /** 大会话首屏尾部窗口：true 时只含最近消息，保存前必须先换完整历史。 */
   __windowed?: boolean
   /** 当前尾部窗口读取的字节数；加载更早历史时按倍扩大。 */

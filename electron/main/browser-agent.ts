@@ -1956,16 +1956,88 @@ class BrowserAgentService {
       return {}
     }
     const svc = this
+    const checks: Array<{ ok: boolean; spec: any; actual?: any; reason?: string }> = []
+    const evaluate = async (expression: string): Promise<any> => {
+      const r = await cdp.send<any>('Runtime.evaluate', {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+      }, 5_000)
+      return r?.result?.value
+    }
+    const selectorInfo = async (selector: string): Promise<any> => evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return { count: document.querySelectorAll(${JSON.stringify(selector)}).length, exists: false };
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return {
+        count: document.querySelectorAll(${JSON.stringify(selector)}).length,
+        exists: true,
+        visible: !!(r.width && r.height) && s.visibility !== 'hidden' && s.display !== 'none',
+        text: String(el.innerText || el.textContent || '').trim().slice(0, 1000),
+        value: 'value' in el ? String(el.value ?? '') : undefined,
+      };
+    })()`)
+    const verify = async (spec: any = {}) => {
+      const deadline = Date.now() + Math.max(0, Math.min(30_000, Number(spec?.timeoutMs) || 0))
+      let actual: any = null
+      let ok = false
+      let reason = ''
+      do {
+        if (spec?.url !== undefined || spec?.urlIncludes !== undefined) {
+          actual = await pageInfo()
+          ok = spec?.url !== undefined ? actual.url === String(spec.url) : actual.url.includes(String(spec.urlIncludes))
+          reason = 'URL 不匹配'
+        } else if (spec?.titleIncludes !== undefined) {
+          actual = await pageInfo()
+          ok = actual.title.includes(String(spec.titleIncludes))
+          reason = '标题不匹配'
+        } else if (spec?.selector) {
+          actual = await selectorInfo(String(spec.selector))
+          const textOk = spec?.text === undefined || String(actual?.text || '').includes(String(spec.text))
+          const valueOk = spec?.value === undefined || String(actual?.value ?? '') === String(spec.value)
+          const visibleOk = spec?.visible === false ? !actual?.visible : actual?.visible !== false
+          const countOk = spec?.minCount === undefined || Number(actual?.count || 0) >= Number(spec.minCount)
+          ok = !!actual?.exists && textOk && valueOk && visibleOk && countOk
+          reason = !actual?.exists ? '元素不存在' : !visibleOk ? '元素不可见' : !textOk ? '文本不匹配' : !valueOk ? '值不匹配' : !countOk ? '数量不足' : ''
+        } else if (spec?.text !== undefined) {
+          actual = await evaluate(`String(document.body?.innerText || '').slice(0, 200000)`)
+          ok = String(actual || '').includes(String(spec.text))
+          reason = '页面文本不包含目标'
+        } else if (spec?.ref !== undefined) {
+          const entry = svc.refsFor(tab.id).get(Number(String(spec.ref).replace(/^@/, '')))
+          actual = entry ? { ref: entry.ref, role: entry.role, name: entry.name } : null
+          ok = !!entry
+          reason = 'ref 不存在或已失效'
+        } else {
+          throw new Error('verify 需要 url / urlIncludes / titleIncludes / selector / text / ref 之一')
+        }
+        if (ok || Date.now() >= deadline) break
+        await new Promise((r) => setTimeout(r, 200))
+      } while (Date.now() < deadline)
+      const check = { ok, spec, actual, reason: ok ? '' : reason }
+      checks.push(check)
+      return check
+    }
     return {
       async goto(url: string, o: any = {}) {
         await svc.navigate(String(url), { wc, waitUntil: (o?.waitUntil || 'load') as WaitUntil, signal })
         return pageInfo()
       },
       async snapshot(o: any = {}) {
+        let rootBackendNodeId: number | undefined
+        if (String(o?.scope || '') === 'subtree') {
+          const n = Number(String(o?.root ?? '').replace(/^@/, ''))
+          rootBackendNodeId = Number.isFinite(n) ? svc.refsFor(tab.id).get(n)?.backendNodeId : undefined
+          if (!rootBackendNodeId) throw new Error('snapshot({scope:"subtree"}) 需要有效的 root ref（先 snapshot 一次）')
+        }
         const snap = await captureSnapshot(cdp, {
           maxChars: Number(o?.maxChars) || 8000,
           maxRefs: Number(o?.maxRefs) || 120,
           includeBox: o?.includeBox === true,
+          interactiveOnly: o?.interactiveOnly === true,
+          viewportOnly: String(o?.scope || '') === 'viewport',
+          rootBackendNodeId,
           oopifFrames: await svc.oopifSources(cdp, wc),
         })
         svc.refsByTab.set(tab.id, snap.refs)
@@ -2011,6 +2083,16 @@ class BrowserAgentService {
       },
       async url() { return (await pageInfo()).url },
       async title() { return (await pageInfo()).title },
+      /** 校验页面状态；不会抛错，返回 {ok, actual, reason}，并计入本次脚本的验证结果 */
+      async verify(spec: any) { return verify(spec || {}) },
+      /** 断言页面状态；失败立即抛错，适合“操作后必须成功”的关键步骤 */
+      async assert(spec: any, message?: string) {
+        const r = await verify(spec || {})
+        if (!r.ok) throw new Error(message || `页面校验失败：${r.reason}`)
+        return r
+      },
+      /** 本次脚本已记录的校验（browser_run 汇总用） */
+      async getChecks() { return checks.slice() },
     }
   }
 
@@ -2022,8 +2104,10 @@ class BrowserAgentService {
     const signal = opts?.signal
     return this.enqueue(owner, async () => {
       assertNotAborted(signal)
-      // 用户点了「暂停/接管」：该会话的浏览器操作直接拒绝，避免 Agent 继续动用户正在看的页面
-      if (owner && this.pausedOwners.has(owner)) {
+      // 用户点了「暂停/接管」：该会话的浏览器操作直接拒绝，避免 Agent 继续动用户正在看的页面。
+      // Space 控制类工具必须放行，否则 Agent 无法查询状态或主动恢复。
+      const spaceControl = toolName === 'browser_space_status' || toolName === 'browser_space_resume'
+      if (owner && this.pausedOwners.has(owner) && !spaceControl) {
         throw new Error('该 Agent 会话已被用户暂停/接管：请在浏览器工具栏点「继续」后再操作（或让用户自己完成剩余步骤）')
       }
       if (owner) this.lastAgentOwner = owner
@@ -2231,6 +2315,27 @@ class BrowserAgentService {
                 return `${i}. ${flag}${kind} ${t.label ? `[${t.label}] ` : ''}tabId=${t.id} ${t.title || '(无标题)'} — ${t.url || '(空白)'}`
               }).join('\n'),
             }
+          }
+          case 'browser_space_status': {
+            const spaceOwner = owner || this.lastAgentOwner || ''
+            const mine = this.tabs.filter((t) => t.agent && (!spaceOwner || t.owner === spaceOwner))
+            const active = this.activeTab()
+            return {
+              text: [
+                `Space：${spaceOwner || '(未绑定会话)'}`,
+                `状态：${spaceOwner && this.pausedOwners.has(spaceOwner) ? '已暂停/已被用户接管' : '可操作'}`,
+                `页面 ${mine.length} 个${active ? `，当前活动：${active.label || active.id}` : ''}`,
+                ...mine.map((t, i) => `${i + 1}. ${t.id === this.activeTabId ? '●' : '○'} ${t.label ? `[${t.label}] ` : ''}${t.title || '(无标题)'} — ${t.url || '(空白)'}`),
+              ].join('\n'),
+            }
+          }
+          case 'browser_space_pause': {
+            this.pauseAgent(owner || undefined)
+            return { text: '已暂停当前 Agent Space：后续浏览器操作会被拒绝，页面不会关闭；可用 browser_space_resume 恢复。' }
+          }
+          case 'browser_space_resume': {
+            this.resumeAgent(owner || undefined)
+            return { text: '已恢复当前 Agent Space：可以继续操作本会话页面。' }
           }
           case 'browser_claim_tab': {
             const tab = this.claimTab(args?.tabId ? String(args.tabId) : undefined, owner)
@@ -2525,6 +2630,14 @@ class BrowserAgentService {
             })
             const parts: string[] = []
             if (logs.length) parts.push(`脚本日志：\n${logs.join('\n')}`)
+            const checks = await (api as any).getChecks?.() || []
+            if (checks.length) {
+              const passed = checks.filter((c: any) => c.ok).length
+              parts.push(`页面校验：${passed}/${checks.length} 通过`
+                + checks.map((c: any, i: number) => `\n${i + 1}. ${c.ok ? '✓' : '✗'} ${JSON.stringify(c.spec)}${c.ok ? '' : ` — ${c.reason}`}`).join(''))
+            } else if (args?.requireVerification !== false) {
+              parts.push('⚠ 本脚本没有调用 browser.verify / browser.assert：动作返回成功不等于业务结果已生效，请在关键步骤后校验页面或读取结果。')
+            }
             if (result !== undefined && result !== null) {
               parts.push(`脚本返回：\n${typeof result === 'string' ? result : JSON.stringify(result, null, 2)}`)
             }
@@ -2702,6 +2815,21 @@ class BrowserAgentService {
       {
         name: 'browser_list_tabs',
         description: '列出浏览器标签页（含 tabId / 标题 / 网址 / 是否本会话标签）。Agent 只能操作本会话的标签，用户标签只读。',
+        inputSchema: { type: 'object', properties: {} },
+      },
+      {
+        name: 'browser_space_status',
+        description: '查看当前 Agent 的浏览器 Space：归属 owner、是否被用户暂停/接管、本 Space 的页面 label / tabId / URL、当前活动页。多Agent或用户接管后先读它再操作。',
+        inputSchema: { type: 'object', properties: {} },
+      },
+      {
+        name: 'browser_space_pause',
+        description: '暂停当前 Agent Space（不关闭页面）：后续浏览器操作会被拒绝，直到 browser_space_resume。用于用户接管或需要人工处理验证码/登录时。',
+        inputSchema: { type: 'object', properties: {} },
+      },
+      {
+        name: 'browser_space_resume',
+        description: '恢复当前 Agent Space：解除暂停，允许继续操作本 Space 的页面。用户完成接管操作或验证后使用。',
         inputSchema: { type: 'object', properties: {} },
       },
       {
@@ -3054,7 +3182,7 @@ class BrowserAgentService {
       },
       {
         name: 'browser_run',
-        description: '在一轮里连续执行多步浏览器操作（脚本化，省去多次模型往返）。脚本在受限 VM 中运行，可用浏览器 API：browser.goto(url,{waitUntil}) / snapshot({maxChars,maxRefs}) / click(target,{button,clickCount}) / fill(target,text,{clear}) / press(key,target?) / hover(target) / select(target,{value|label|index}) / waitFor({kind,value,state,timeoutMs}) / extract({format:"text"|"markdown",maxChars,offset}) / url() / title() / sleep(ms)。target 可为 ref 数字、"@3"、CSS 选择器或 {ref|selector|text}。用 return 或 console.log 输出；默认脚本结束后附最终页面快照。多步任务应优先用它；变量不跨轮，但页面与 ref 保留。',
+        description: '在一轮里连续执行多步浏览器操作（脚本化，省去多次模型往返）。脚本在受限 VM 中运行，可用浏览器 API：browser.goto(url,{waitUntil}) / snapshot({scope:"viewport"|"full_page"|"subtree",root,interactiveOnly,maxChars,maxRefs}) / click(target,{button,clickCount}) / fill(target,text,{clear}) / press(key,target?) / hover(target) / select(target,{value|label|index}) / waitFor({kind,value,state,timeoutMs}) / extract({format:"text"|"markdown",maxChars,offset}) / url() / title() / sleep(ms) / verify(spec) / assert(spec,message?)。target 可为 ref 数字、"@3"、CSS 选择器或 {ref|selector|text}。关键操作后必须用 verify/assert 校验页面或读取结果；动作返回成功不等于业务完成。默认脚本结束后附最终页面快照并汇总校验结果。变量不跨轮，但页面与 ref 保留。',
         inputSchema: {
           type: 'object',
           properties: {

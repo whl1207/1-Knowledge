@@ -224,8 +224,20 @@ export function useAgentRun(deps: AgentRunDeps) {
       }
       if (byPath.size) assistantMsg.deliverables = Array.from(byPath.values())
     }
+    let lastNoticeText = ''
     const unsub = agentBridge.on((v) => {
       if (v.id !== viewId) return
+      // 运行期非致命提示（尤其撞到单 turn step 上限）：必须让用户看到，
+      // 否则下一轮 turn-start 清空 notice 后就像“什么都没发生”。
+      const noticeText = String(v.notice || '').trim()
+      if (noticeText) {
+        if (noticeText !== lastNoticeText) {
+          lastNoticeText = noticeText
+          ElMessage.warning(noticeText)
+        }
+      } else if (!v.lastError) {
+        lastNoticeText = ''
+      }
       // 跨轮 resume：send() 的首次 notify 发生在主进程 turn-start 之前，view 里仍是上一轮的
       // steps / token 用量 / 压缩卡片。等 turn 真正推进后再投影，否则新消息会「继承」上一轮显示。
       // （turn-start 到达时 bridge 已把 v.turn 更新为新 turn，且 steps 已重置。）
@@ -573,6 +585,9 @@ export function useAgentRun(deps: AgentRunDeps) {
     let changed = false
     for (const chat of (chatsRef.value || []) as any[]) {
       if (!chat || !Array.isArray(chat.messages)) continue
+      // MCP 会话由主进程 + MCP 镜像管理生命周期；不能让普通 agent 对账把
+      // 没有 agentViewId 的占位消息当成“执行已中断”的孤儿消息。
+      if (chat.mcpOrigin === true) continue
       if (onlyChatId && chat.id !== onlyChatId) continue
       for (const msg of chat.messages as any[]) {
         if (!msg || msg.role !== 'assistant') continue

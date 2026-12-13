@@ -21,6 +21,7 @@ import { app } from 'electron'
 import { promises as fsp } from 'node:fs'
 import { join } from 'node:path'
 import { atomicWrite } from './atomic-write'
+import { loadChat } from './chat-store'
 import {
   describeTiming,
   nextOccurrence,
@@ -29,25 +30,45 @@ import {
 } from '@/shared/scheduleTime'
 
 const FILE_NAME = 'schedules.json'
-const VERSION = 1
+const VERSION = 2
 const MAX_HISTORY = 200
 /** 同一任务两次投递之间的最小间隔（DSH 默认 60s；`every` 的 60s 下限已由 timing 保证） */
 const MIN_DELIVERY_GAP_MS = 60_000
 
 export type ScheduleTargetKind = 'chat' | 'new_chat_once' | 'new_chat'
 
+export interface ScheduleChatTemplate {
+  workspace?: string
+  noWorkspace?: boolean
+  config?: Record<string, any>
+  /** 新建/复用目标时使用的智能体预设；__normal__ = 普通对话 */
+  agentPresetId?: string
+  agentPresetName?: string
+  agentMode?: 'agent' | 'normal'
+  /** 新建聊天时的权限快照（仅参考；实际权限仍由全局安全策略决定） */
+  sandboxMode?: 'safe' | 'workspace' | 'trusted'
+}
+
 export interface ScheduleTarget {
   kind: ScheduleTargetKind
   /** kind='chat' 必有；new_chat_once 首次投递后回填 */
   chatId?: string
-  /** 新建聊天时套用的模板（模型配置 / 工作区快照，渲染层创建时用） */
-  chatTemplate?: {
-    workspace?: string
-    noWorkspace?: boolean
-    config?: Record<string, any>
-  }
+  /** 新建聊天时套用的模板（模型配置 / 工作区 / 智能体预设） */
+  chatTemplate?: ScheduleChatTemplate
   /** 新聊天标题（空 = 用任务标题） */
   title?: string
+}
+
+/** 一次定时投递对应的执行状态；投递回执 ≠ 执行成功。 */
+export interface ScheduleExecution {
+  taskId: string
+  scheduledAt: string
+  chatId?: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  startedAt: string
+  endedAt?: string
+  summary?: string
+  error?: string
 }
 
 export interface ScheduleReceipt {
@@ -80,6 +101,11 @@ export interface ScheduleTask {
   updatedAt: string
   lastDelivery?: ScheduleReceipt
   deliveryHistory: ScheduleReceipt[]
+  /** 创建者 / 关注会话（用于归属和完成通知） */
+  createdByChatId?: string
+  involvedChatIds?: string[]
+  /** 最近一次投递对应的执行状态 */
+  execution?: ScheduleExecution | null
   /** 尚未被渲染层确认的投递（at-least-once；下次启动补投） */
   pending?: SchedulePending | null
 }
@@ -135,8 +161,38 @@ function sanitizeTarget(input: any): ScheduleTarget | null {
   if (kind !== 'chat' && kind !== 'new_chat_once' && kind !== 'new_chat') return null
   const chatId = typeof input?.chatId === 'string' && input.chatId.trim() ? input.chatId.trim() : undefined
   if (kind === 'chat' && !chatId) return null
-  const tpl = input?.chatTemplate && typeof input.chatTemplate === 'object' ? input.chatTemplate : undefined
-  return { kind, ...(chatId ? { chatId } : {}), ...(tpl ? { chatTemplate: tpl } : {}), ...(typeof input?.title === 'string' ? { title: input.title } : {}) }
+  const rawTpl = input?.chatTemplate && typeof input.chatTemplate === 'object' ? input.chatTemplate : null
+  let template: ScheduleChatTemplate | undefined
+  if (rawTpl) {
+    const tpl: ScheduleChatTemplate = {}
+    if (typeof rawTpl.workspace === 'string' && rawTpl.workspace.trim()) tpl.workspace = rawTpl.workspace.trim()
+    if (rawTpl.noWorkspace === true) tpl.noWorkspace = true
+    if (rawTpl.config && typeof rawTpl.config === 'object') tpl.config = rawTpl.config
+    if (typeof rawTpl.agentPresetId === 'string' && rawTpl.agentPresetId.trim()) tpl.agentPresetId = rawTpl.agentPresetId.trim()
+    if (typeof rawTpl.agentPresetName === 'string' && rawTpl.agentPresetName.trim()) tpl.agentPresetName = rawTpl.agentPresetName.trim()
+    if (rawTpl.agentMode === 'agent' || rawTpl.agentMode === 'normal') tpl.agentMode = rawTpl.agentMode
+    if (rawTpl.sandboxMode === 'safe' || rawTpl.sandboxMode === 'workspace' || rawTpl.sandboxMode === 'trusted') tpl.sandboxMode = rawTpl.sandboxMode
+    if (Object.keys(tpl).length) template = tpl
+  }
+  return {
+    kind,
+    ...(chatId ? { chatId } : {}),
+    ...(template ? { chatTemplate: template } : {}),
+    ...(typeof input?.title === 'string' && input.title.trim() ? { title: input.title.trim() } : {}),
+  }
+}
+
+/** 目标会话必须存在、未归档、不是子代理/MCP 只读会话。 */
+async function validateTarget(target: ScheduleTarget): Promise<ScheduleError | null> {
+  if (target.kind !== 'chat' && !target.chatId) return null
+  const chatId = target.chatId
+  if (!chatId) return { ok: false, code: 'schedule_target_invalid', message: '目标会话不存在' }
+  const chat = await loadChat(chatId).catch(() => null)
+  if (!chat) return { ok: false, code: 'schedule_target_invalid', message: '目标会话不存在或已被删除' }
+  if (chat.archived === true) return { ok: false, code: 'schedule_target_invalid', message: '目标会话已归档，请选择其它会话' }
+  if (chat.mcpOrigin === true) return { ok: false, code: 'schedule_target_invalid', message: '不能把定时任务投递到 MCP 只读会话' }
+  if (chat.parentId) return { ok: false, code: 'schedule_target_invalid', message: '不能把定时任务投递到子智能体会话' }
+  return null
 }
 
 function decodeTask(raw: any): ScheduleTask | null {
@@ -166,8 +222,11 @@ function decodeTask(raw: any): ScheduleTask | null {
     scheduledAt,
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : nowIso(),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : nowIso(),
+    ...(typeof raw.createdByChatId === 'string' && raw.createdByChatId.trim() ? { createdByChatId: raw.createdByChatId.trim() } : {}),
+    ...(Array.isArray(raw.involvedChatIds) ? { involvedChatIds: raw.involvedChatIds.map(String).filter(Boolean) } : {}),
     ...(raw.lastDelivery && typeof raw.lastDelivery === 'object' ? { lastDelivery: raw.lastDelivery } : {}),
     deliveryHistory: history,
+    ...(raw.execution && typeof raw.execution === 'object' ? { execution: raw.execution } : {}),
     ...(raw.pending && typeof raw.pending === 'object' ? { pending: raw.pending } : {}),
   }
 }
@@ -188,6 +247,7 @@ export async function loadSchedules(): Promise<void> {
     tasks = []
   }
   armTimer()
+  startExecutionMonitor()
 }
 
 async function persist(): Promise<void> {
@@ -230,6 +290,22 @@ export async function fireDue(): Promise<void> {
     if (task.status !== 'active') continue
     const at = Date.parse(task.scheduledAt)
     if (!Number.isFinite(at) || at > now) continue
+    // 复用目标同一时间只允许一个执行槽；上一次还在跑时跳过本次发生时刻。
+    if (task.execution && (task.execution.status === 'queued' || task.execution.status === 'running')) {
+      const next = nextOccurrence(task.timing, now)
+      if (next) task.scheduledAt = new Date(next).toISOString()
+      else task.status = 'ended'
+      task.updatedAt = nowIso()
+      changed = true
+      continue
+    }
+    const targetError = await validateTarget(task.target)
+    if (targetError) {
+      task.status = 'ended'
+      task.updatedAt = nowIso()
+      changed = true
+      continue
+    }
     const occurrenceIso = new Date(at).toISOString()
     const pending: SchedulePending = {
       scheduledAt: occurrenceIso,
@@ -313,6 +389,8 @@ export interface CreateInput {
   prompt: string
   timing: any
   target: any
+  createdByChatId?: string
+  involvedChatIds?: string[]
 }
 
 export async function createTask(input: CreateInput): Promise<ScheduleResult<{ task: ScheduleTask }>> {
@@ -327,6 +405,8 @@ export async function createTask(input: CreateInput): Promise<ScheduleResult<{ t
   }
   const target = sanitizeTarget(input?.target)
   if (!target) return { ok: false, code: 'schedule_input_invalid', message: '目的地不合法' }
+  const targetError = await validateTarget(target)
+  if (targetError) return targetError
   const first = nextOccurrence(timingCheck.timing, Date.now())
   if (!first) return { ok: false, code: 'schedule_input_invalid', message: '这次时间规则没有未来的发生时刻' }
   const task: ScheduleTask = {
@@ -339,6 +419,12 @@ export async function createTask(input: CreateInput): Promise<ScheduleResult<{ t
     scheduledAt: new Date(first).toISOString(),
     createdAt: nowIso(),
     updatedAt: nowIso(),
+    ...(input.createdByChatId ? { createdByChatId: String(input.createdByChatId) } : {}),
+    involvedChatIds: Array.from(new Set([
+      ...(Array.isArray(input.involvedChatIds) ? input.involvedChatIds.map(String).filter(Boolean) : []),
+      ...(input.createdByChatId ? [String(input.createdByChatId)] : []),
+      ...(target.kind === 'chat' && target.chatId ? [target.chatId] : []),
+    ])),
     deliveryHistory: [],
   }
   tasks.push(task)
@@ -395,7 +481,14 @@ export async function editTask(input: UpdateInput): Promise<ScheduleResult<{ tas
   if (patch.target !== undefined) {
     const target = sanitizeTarget(patch.target)
     if (!target) return { ok: false, code: 'schedule_input_invalid', message: '目的地不合法' }
+    const targetError = await validateTarget(target)
+    if (targetError) return targetError
     task.target = target
+    task.involvedChatIds = Array.from(new Set([
+      ...(Array.isArray(task.involvedChatIds) ? task.involvedChatIds : []),
+      ...(task.createdByChatId ? [task.createdByChatId] : []),
+      ...(target.kind === 'chat' && target.chatId ? [target.chatId] : []),
+    ]))
   }
   if (patch.active !== undefined) {
     if (patch.active) {
@@ -420,6 +513,11 @@ export async function runTaskNow(id: string): Promise<ScheduleResult<{ pending: 
   const task = tasks.find((t) => t.id === id)
   if (!task) return { ok: false, code: 'schedule_not_found', message: '任务不存在' }
   if (task.status === 'ended') return { ok: false, code: 'schedule_input_invalid', message: '任务已结束，先恢复再执行' }
+  if (task.execution && (task.execution.status === 'queued' || task.execution.status === 'running')) {
+    return { ok: false, code: 'schedule_busy', message: '该任务上一次投递仍在执行，请稍后再试' }
+  }
+  const targetError = await validateTarget(task.target)
+  if (targetError) return targetError
   const pending: SchedulePending = {
     scheduledAt: nowIso(),
     createdAt: nowIso(),
@@ -463,6 +561,14 @@ export async function ackDelivery(input: {
   if (task.target.kind === 'new_chat_once' && !task.target.chatId && receipt.chatId) {
     task.target.chatId = receipt.chatId
   }
+  const execChatId = receipt.chatId || task.target.chatId
+  task.execution = execChatId ? {
+    taskId: task.id,
+    scheduledAt: receipt.scheduledAt,
+    chatId: execChatId,
+    status: 'queued',
+    startedAt: receipt.deliveredAt,
+  } : null
   task.pending = null
   task.updatedAt = nowIso()
   await persist()
@@ -470,12 +576,116 @@ export async function ackDelivery(input: {
   return { ok: true, task }
 }
 
+// ---------------- 执行状态（投递 ≠ 执行） ----------------
+
+const EXECUTION_STALE_MS = 2 * 60 * 60 * 1000
+const EXECUTION_NO_START_MS = 15 * 60 * 1000
+let executionTimer: ReturnType<typeof setInterval> | null = null
+
+function startExecutionMonitor(): void {
+  if (executionTimer) return
+  executionTimer = setInterval(() => { void refreshExecutions() }, 10_000)
+  if (typeof (executionTimer as any)?.unref === 'function') (executionTimer as any).unref()
+}
+
+async function refreshExecutions(): Promise<void> {
+  await loadSchedules()
+  let changed = false
+  for (const task of tasks) {
+    const exec = task.execution
+    if (!exec || exec.status === 'completed' || exec.status === 'failed' || exec.status === 'cancelled') continue
+    const chatId = exec.chatId || task.target.chatId
+    if (!chatId) continue
+    const chat = await loadChat(chatId).catch(() => null)
+    if (!chat) {
+      task.execution = { ...exec, status: 'failed', endedAt: nowIso(), error: '目标会话已不存在' }
+      changed = true
+      continue
+    }
+    const deliveredAt = Date.parse(exec.startedAt) || 0
+    const messages = Array.isArray(chat.messages) ? chat.messages : []
+    let userIndex = -1
+    for (let i = 0; i < messages.length; i++) {
+      const m: any = messages[i]
+      if (!m || m.role !== 'user') continue
+      const ts = Number(m.timestamp) || 0
+      if (ts + 5000 < deliveredAt) continue
+      if ((m.scheduleId && String(m.scheduleId) === task.id) || String(m.content || '').trim() === task.prompt.trim()) {
+        userIndex = i
+        break
+      }
+    }
+    if (userIndex < 0) {
+      if (Date.now() - deliveredAt > EXECUTION_NO_START_MS && !chat.isGenerating) {
+        task.execution = { ...exec, status: 'failed', endedAt: nowIso(), error: '投递后未在目标会话中开始执行' }
+        changed = true
+      }
+      continue
+    }
+    const reply: any = messages.slice(userIndex + 1).find((m: any) => m?.role === 'assistant')
+    if (reply && reply.isExecuting !== true && String(reply.content || '').trim()) {
+      task.execution = {
+        ...exec,
+        status: 'completed',
+        endedAt: nowIso(),
+        summary: String(reply.content).slice(0, 500),
+      }
+      changed = true
+    } else if (reply?.isExecuting === true || chat.isGenerating === true) {
+      if (exec.status !== 'running') {
+        task.execution = { ...exec, status: 'running' }
+        changed = true
+      }
+    } else if (Date.now() - deliveredAt > EXECUTION_STALE_MS) {
+      task.execution = { ...exec, status: 'failed', endedAt: nowIso(), error: '执行超时或没有产生回复' }
+      changed = true
+    }
+  }
+  if (changed) {
+    await persist()
+    emitChanged()
+  }
+}
+
+/** 外部事件投递（对应 DSH 的 ctx.schedule.submit）：不消耗定时发生时刻。 */
+export async function submitToTask(id: string, text: string): Promise<ScheduleResult<{ pending: SchedulePending }>> {
+  await loadSchedules()
+  const task = tasks.find((t) => t.id === id)
+  if (!task) return { ok: false, code: 'schedule_not_found', message: '任务不存在' }
+  if (task.status !== 'active') return { ok: false, code: 'schedule_input_invalid', message: '任务未开启' }
+  const content = String(text || '').trim()
+  if (!content) return { ok: false, code: 'schedule_input_invalid', message: '投递内容不能为空' }
+  const targetError = await validateTarget(task.target)
+  if (targetError) return targetError
+  const pending: SchedulePending = {
+    scheduledAt: nowIso(),
+    createdAt: nowIso(),
+    prompt: content,
+    title: task.title,
+    target: { ...task.target },
+  }
+  task.pending = pending
+  task.updatedAt = nowIso()
+  await persist()
+  emitDeliver(task, pending)
+  emitChanged()
+  return { ok: true, pending }
+}
+
 /** 目标聊天归档 / 删除：删除其任务（DSH 的 archiveAdmission） */
 export async function disposeForChat(chatId: string): Promise<{ removed: number }> {
   await loadSchedules()
   if (!chatId) return { removed: 0 }
   const before = tasks.length
-  tasks = tasks.filter((t) => !(t.target.kind === 'chat' && t.target.chatId === chatId))
+  tasks = tasks.filter((t) => {
+    if (t.target.chatId !== chatId) return true
+    if (t.target.kind === 'chat') return false
+    // new_chat_once：清掉失效绑定，下次投递重新创建；任务本身保留。
+    delete t.target.chatId
+    t.execution = null
+    t.updatedAt = nowIso()
+    return true
+  })
   const removed = before - tasks.length
   if (removed) {
     await persist()

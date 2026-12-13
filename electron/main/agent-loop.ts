@@ -1137,9 +1137,32 @@ class AgentImpl implements AgentControl {
       while (owesWork && !this.disposed) {
         if (this.turnController.signal.aborted) break
         if (maxSteps > 0 && stepsInTurn >= maxSteps) {
-          // 防死循环：达到单 turn step 上限（fail-loud，不静默截断）
+          // 单 turn 预算只结束“这一轮”，不把长期目标判死。DSH 的 goal round 与
+          // 单 turn step/token 预算是两个维度：本轮到顶 → 收敛 turn → 下一轮继续。
+          const goal = getAgentGoal(this.id)
+          const hasHuman = this.inbox.some((i) => i.kind === 'user' && i.source !== 'goal')
+          const canContinueGoal = !!goal && goal.status === 'active' && goal.armed !== false
+            && goal.rounds < goal.maxRounds && !hasHuman
+          if (canContinueGoal) {
+            const next = setAgentGoal(this.id, { rounds: goal!.rounds + 1 })
+            if (next) this.send(goalRoundPrompt(next), 'goal')
+            const message = stepLimitMessage(maxSteps) + '；本轮已收口，目标将在下一轮继续。'
+            this.emit('agent/notice', { kind: 'step-limit', message })
+            break
+          }
           const message = stepLimitMessage(maxSteps)
+            + (goal && goal.status === 'active'
+              ? (hasHuman ? '；检测到用户输入，目标暂停等待你处理。' : '；目标已达到轮次上限，已暂停自动推进。')
+              : '。可在智能体预设里调高单轮步数后重试。')
+          if (goal && goal.status === 'active') {
+            setAgentGoal(this.id, {
+              status: hasHuman ? 'paused' : 'blocked',
+              armed: false,
+              ...(hasHuman ? {} : { blockedReason: { code: 'step-limit', message } }),
+            })
+          }
           sessionLog.append(this.id, 'agent/status', { status: 'error' })
+          this.emit('agent/notice', { kind: 'step-limit', message })
           this.emit('agent/error', { message })
           this.setError(message)
           jobRegistry.fail(this.jobId!, message)
@@ -1323,11 +1346,7 @@ class AgentImpl implements AgentControl {
                 // 关键：目标轮次作为**下一轮 turn**排队，而不是在当前 turn 里继续堆 step。
                 // 这样每轮都有独立 turn/step 边界、独立 job、取消与持久化语义，和 DSH 的
                 // goal-round driver 一致；driveInternal 会在当前 turn 收口后取走这条消息。
-                this.send(
-                  `继续推进当前目标（第 ${next.rounds}/${next.maxRounds} 轮）：${next.text}\n`
-                  + '先检查已完成的部分，只做剩余工作，不要重复已完成的操作；完成后调用 update_goal 标记 completed，需要用户输入时调用 ask_user。',
-                  'goal',
-                )
+                this.send(goalRoundPrompt(next), 'goal')
               }
             }
           }
@@ -1710,6 +1729,32 @@ class AgentImpl implements AgentControl {
    * 摘要由当前模型生成（一次无工具的独立会话，可在「设置 → 日志」审计）；
    * 摘要失败时退化为**无 LLM 的关键信息索引**，保证"绝不因超限中断"。
    */
+  /**
+   * 压缩后需要让模型知道、但不应该每轮重复的持久状态。
+   * 只给当前 goal 的进度摘要和 plan 的短标题；完整计划正文仍在历史 / plan/write 里。
+   */
+  private durableStateBlock(): string {
+    const goal = getAgentGoal(this.id)
+    const planMode = getAgentPlanMode(this.id)
+    const planHead = this._plan
+      ? String(this._plan).split('\n').filter((x) => x.trim()).slice(0, 3).join('\n').slice(0, 500)
+      : ''
+    if (!goal && !planMode && !planHead) return ''
+    const lines = ['<durable_state>']
+    if (goal) {
+      lines.push(`goal: ${goal.status} ${goal.rounds}/${goal.maxRounds} — ${String(goal.text).slice(0, 400)}`)
+      const cp = goal.checkpoint
+      if (cp?.done?.length) lines.push(`done: ${cp.done.slice(0, 12).join('；')}`)
+      if (cp?.remaining?.length) lines.push(`remaining: ${cp.remaining.slice(0, 12).join('；')}`)
+      if (cp?.next) lines.push(`next: ${cp.next}`)
+      if (goal.blockedReason) lines.push(`blocked: ${goal.blockedReason.code} — ${goal.blockedReason.message}`)
+    }
+    if (planMode) lines.push('plan_mode: active')
+    if (planHead) lines.push(`plan:\n${planHead}`)
+    lines.push('</durable_state>')
+    return lines.join('\n')
+  }
+
   private async compact(kind: 'auto' | 'overflow-retry' | 'manual'): Promise<boolean> {
     if (this.compacting) return false
     this.compacting = true
@@ -1765,7 +1810,11 @@ class AgentImpl implements AgentControl {
       const droppedItems = items.slice(plan.startIndex, plan.endIndex)
       const tokensBefore = droppedTokens
       const summary = (await this.summarize(buildCompactionPrompt(droppedItems), kind)) || indexSummary(droppedItems)
-      const replacement: BudgetMessage = { role: 'user', content: renderCompactedCheckpoint(summary) }
+      // 压缩会遮蔽历史：把当前目标 / 检查点 / 计划标题作为一次性恢复块一起保留。
+      // 这不是每轮重复的 system prompt；完整 plan 正文仍只在 plan/write / 工具历史里。
+      const durable = this.durableStateBlock()
+      const summaryForContext = durable ? `${durable}\n\n${summary}` : summary
+      const replacement: BudgetMessage = { role: 'user', content: renderCompactedCheckpoint(summaryForContext) }
       const tokensAfter = estimateMessagesTokens([replacement])
       // 硬校验：替换必须**确实更小**（复刻 DSH 的 "summary is not smaller than the shadowed content"）。
       // 没有这条，一旦摘要器返回比原文还长的文本，"压缩"反而会把上下文推得更高，
@@ -1786,7 +1835,7 @@ class AgentImpl implements AgentControl {
       sessionLog.append(this.id, 'context/compaction', {
         fromSeq,
         toSeq,
-        summary,
+        summary: summaryForContext,
         tokensBefore,
         tokensAfter,
         requestTokensBefore,
@@ -3052,6 +3101,18 @@ async function runLlmOnce(opts: {
   }
 }
 
+/** 一次性文本生成（标题润色等旁路请求；不进入聊天会话日志）。 */
+export async function generateTextOnce(opts: {
+  prompt: string
+  systemPrompt?: string
+  provider: string
+  config?: any
+  llmConfig?: any
+  label?: string
+}): Promise<string> {
+  return runLlmOnce(opts)
+}
+
 /** 把 agent 放进注册表并启动驱动器（创建 / 恢复共用） */
 function attachAgent(agent: AgentImpl, parentId?: string): void {
   agents.set(agent.id, agent)
@@ -3635,6 +3696,29 @@ export function stepLimitMessage(maxSteps: number): string {
 }
 
 /**
+ * Goal round prompt：只带目标、轮次、检查点和工作规则。
+ * 不重复完整计划 / 工具历史；完整上下文仍在同一会话历史里。
+ */
+export function goalRoundPrompt(goal: AgentGoal): string {
+  const cp = goal.checkpoint
+  const lines = [
+    '<goal_round>',
+    `objective: ${JSON.stringify(goal.text)}`,
+    `round: ${goal.rounds}/${goal.maxRounds}`,
+    ...(cp?.done?.length ? [`done: ${cp.done.slice(0, 20).join('；')}`] : []),
+    ...(cp?.remaining?.length ? [`remaining: ${cp.remaining.slice(0, 20).join('；')}`] : []),
+    ...(cp?.next ? [`next: ${cp.next}`] : []),
+    ...(cp?.note ? [`note: ${cp.note}`] : []),
+    '使用当前工作区、工具结果和持久状态作为事实依据。',
+    '只做剩余工作，不要重复已完成的操作。',
+    '结束时用 update_goal 写入 checkpoint（done / remaining / next），下一轮只依赖这个摘要。',
+    '完成后调用 update_goal 标记 completed；需要用户输入时调用 ask_user。',
+    '</goal_round>',
+  ]
+  return lines.join('\n')
+}
+
+/**
  * 委派执行（`ctx.agent.run` 的主进程侧）：创建**独立会话** → 跑一轮 → **无论成败都在 finally 里销毁** →
  * 归一成插件可见的结果。
  *
@@ -3791,6 +3875,18 @@ export function setAgentGoal(
   const blockedReason = status === 'blocked'
     ? (patch.blockedReason || prev?.blockedReason || { code: 'blocked', message: '目标已阻塞' })
     : undefined
+  const checkpoint = patch.checkpoint !== undefined
+    ? (patch.checkpoint && typeof patch.checkpoint === 'object'
+      ? {
+          round: Number(patch.checkpoint.round) || undefined,
+          done: Array.isArray(patch.checkpoint.done) ? patch.checkpoint.done.map(String).slice(0, 40) : undefined,
+          remaining: Array.isArray(patch.checkpoint.remaining) ? patch.checkpoint.remaining.map(String).slice(0, 40) : undefined,
+          next: patch.checkpoint.next ? String(patch.checkpoint.next).slice(0, 1000) : undefined,
+          note: patch.checkpoint.note ? String(patch.checkpoint.note).slice(0, 1000) : undefined,
+          at: Number(patch.checkpoint.at) || Date.now(),
+        }
+      : undefined)
+    : prev?.checkpoint
   const next: AgentGoal = {
     id: prev?.id || `goal-${randomUUID()}`,
     text,
@@ -3804,6 +3900,7 @@ export function setAgentGoal(
         ? (prev?.armed ?? true)
         : false,
     ...(blockedReason ? { blockedReason } : {}),
+    ...(checkpoint ? { checkpoint } : {}),
     createdAt: prev?.createdAt || Date.now(),
     updatedAt: Date.now(),
   }

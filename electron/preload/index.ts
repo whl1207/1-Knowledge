@@ -424,6 +424,9 @@ const dsh = {
     unwatch(): Promise<{ ok: boolean }> {
       return invokeIpc('agentPresets:unwatch')
     },
+    sync(payload: { presets: unknown[]; workspaces?: unknown[]; settings?: { sandboxMode?: string; generalMaxSteps?: number } }): Promise<{ ok: boolean; count: number }> {
+      return invokeIpc('agentPresets:sync', payload)
+    },
     onChanged(cb: (payload: { dir: string; paths: string[] }) => void): () => void {
       const listener = (_event: unknown, payload: { dir: string; paths: string[] }) => cb(payload)
       ipcRenderer.on('agentPresets:changed', listener)

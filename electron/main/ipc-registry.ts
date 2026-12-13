@@ -28,6 +28,7 @@ import { generateSdkDocs } from './code-sdk'
 import * as usageLog from './usage-log'
 import * as chatStore from './chat-store'
 import { startAgentPresetWatch, stopAgentPresetWatch } from './agent-preset-watch'
+import { syncAgentMcpPresets } from './agent-mcp-service'
 import { recordTiming } from './timing-log'
 import * as schedule from './schedule-service'
 import { closeCachedKbVectorStore, isVectorStoreAvailable, kbdbPathFor, openCachedKbVectorStore, vectorStoreAvailability } from './kb-vector-store'
@@ -136,6 +137,8 @@ export function registerNamespacedIpc(): void {
     stopAgentPresetWatch()
     return { ok: true }
   })
+  /** 渲染层把「允许 MCP」的预设快照同步给主进程（agent_run 用 preset_id 选择） */
+  registerIpc('agentPresets:sync', async (payload) => syncAgentMcpPresets(payload))
 
   // ---------------- sessionLog:*（会话事件日志，单一事实源） ----------------
   registerIpc('sessionLog:list', () => {
