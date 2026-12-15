@@ -281,8 +281,9 @@ export function normalizeReasoning(think: any): { enabled: boolean; effort: Reas
   const s = String(think).toLowerCase().trim()
   if (s === 'none' || s === 'off' || s === 'disabled' || s === 'false') return { enabled: false, effort: 'none' }
   if (s === 'low' || s === 'minimal') return { enabled: true, effort: 'low' }
-  if (s === 'medium') return { enabled: true, effort: 'medium' }
-  if (s === 'max' || s === 'ultra') return { enabled: true, effort: 'max' }
+  // 统一为四档：off/none、low、high、max；历史 medium 归入 high。
+  if (s === 'medium') return { enabled: true, effort: 'high' }
+  if (s === 'max' || s === 'ultra' || s === 'xhigh') return { enabled: true, effort: 'max' }
   return { enabled: true, effort: 'high' }
 }
 
@@ -294,6 +295,19 @@ function deepseekEffort(effort: ReasoningEffort): 'none' | 'low' | 'high' | 'max
 /** Ollama / LM Studio 档位：仅支持 low/medium/high（max 回退为 high），关闭时用 none */
 function localEffort(effort: ReasoningEffort): 'none' | 'low' | 'medium' | 'high' {
   return effort === 'max' ? 'high' : (effort === 'none' ? 'none' : effort)
+}
+
+/**
+ * 本地 / OpenAI 兼容网关的 thinking 档位。
+ * 兼容网关通常接受 none/low/medium/high/xhigh/max，但部分本地实现
+ * 不认识内部档位 max/medium：这里自动把 max → xhigh、medium → high，
+ * 关闭时用 none，避免发送非标准值 off。
+ */
+function compatEffort(effort: ReasoningEffort): 'none' | 'low' | 'high' | 'xhigh' {
+  if (effort === 'none') return 'none'
+  if (effort === 'max') return 'xhigh'
+  if (effort === 'medium') return 'high'
+  return effort
 }
 
 // ---------- 上下文窗口探测（各来源差异大，按来源分派） ----------
@@ -1756,8 +1770,15 @@ export class AIUtils {
             requestBody.thinking = { type: reasoning.enabled ? 'enabled' : 'disabled' }
             if (reasoning.enabled) requestBody.reasoning_effort = deepseekEffort(reasoning.effort)
         } else if (reasoning.enabled) {
-            requestBody.reasoning_effort = reasoning.effort
+            // 本地 / 兼容网关用 low/high/xhigh 方言；官方云端 max 降级为 high。
+            // OpenAI 官方最高只到 high（max 不通用）；DeepSeek 保留 max。
+            requestBody.reasoning_effort = isCloudOfficial
+                ? (reasoning.effort === 'max' ? 'high' : reasoning.effort)
+                : compatEffort(reasoning.effort)
         }
+        // 关闭思考时不发送 reasoning_effort：不同 Qwen 网关对“关闭值”的枚举不一致
+        // （有的只收 off，有的只收 none，有的完全不收）；统一用 enable_thinking=false
+        // 关闭，避免因为枚举差异直接 400。开启时仍按上面的兼容映射发送。
         if (!isCloudOfficial) requestBody.chat_template_kwargs = { enable_thinking: reasoning.enabled }
         return requestBody;
     }

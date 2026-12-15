@@ -32,7 +32,17 @@ function toPlain(value: any): any {
 // 兼容 window.ipcRenderer 缺失（纯浏览器预览环境）
 function invoke(channel: string, payload: any): Promise<any> {
   if (aikmIpcAvailable() && typeof aikmIpc.invoke === 'function') {
-    return aikmIpc.invoke(channel, toPlain(payload))
+    return aikmIpc.invoke(channel, toPlain(payload)).then((res: any) => {
+      // 主进程统一返回 { ok, data | error } 信封；旧实现直接返回 res，
+      // 导致 MCP 并发/焦点/快照 IPC 全部读不到 data（看起来像“默认 8”“没步骤”）。
+      if (res && typeof res === 'object' && 'ok' in res) {
+        if (res.ok) return res.data
+        const err: any = new Error(res.error?.message || 'IPC 调用失败')
+        err.code = res.error?.code || 'INTERNAL'
+        throw err
+      }
+      return res
+    })
   }
   return Promise.reject(new Error('IPC 不可用（请在 Electron 中运行）'))
 }
@@ -42,6 +52,39 @@ export class MCPManager {
   private toolsCache = new Map<string, McpTool[]>()
   private configs = new Map<string, McpServerConfig>()
   private statusCache = new Map<string, string>()
+
+  /** AI-KM「Agent 控制」MCP 服务的并发/深度上限（运行时设置）。 */
+  async getAgentLimits(): Promise<{ maxAgents: number; maxDepth: number }> {
+    const res = await invoke('agentMcp:limits:get', {})
+    return {
+      maxAgents: Number(res?.maxAgents) || 8,
+      maxDepth: Number(res?.maxDepth) || 3,
+    }
+  }
+
+  async setAgentLimits(input: { maxAgents: number; maxDepth?: number }): Promise<{ maxAgents: number; maxDepth: number }> {
+    const res = await invoke('agentMcp:limits:set', input)
+    return {
+      maxAgents: Number(res?.maxAgents) || 8,
+      maxDepth: Number(res?.maxDepth) || 3,
+    }
+  }
+
+  /** 告诉主进程当前打开的 MCP 会话；后台 MCP 不再向 Renderer 推送流式事件。 */
+  async setAgentFocus(agentId?: string | null): Promise<void> {
+    try {
+      await invoke('agentMcp:focus', { agentId: agentId || null })
+    } catch { /* 旧主进程未注册该通道时忽略 */ }
+  }
+
+  /** Host 侧实时投影；Renderer 只拉当前 MCP 会话，不重放后台事件。 */
+  async getAgentSnapshot(agentId: string, afterRevision = 0): Promise<any> {
+    return invoke('agentMcp:snapshot', { key: agentId, after_revision: afterRevision })
+  }
+
+  async getAgentStatusTable(): Promise<Record<string, { status: string; updatedAt: number; run_id: string; name: string }>> {
+    return invoke('agentMcp:status', {})
+  }
 
   /** 解析连接键：有 serverId 用 serverId，否则退化为 inline-<connKey> */
   private resolve(connKey: number | string, serverId?: string): string {

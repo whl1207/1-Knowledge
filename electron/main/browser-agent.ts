@@ -1094,7 +1094,8 @@ class BrowserAgentService {
       .map((t, i) => ({ t, i }))
       .filter(({ t }) =>
         t.agent &&
-        !t.owner &&
+        // 属主归 MCP 的标签此前被排除，24 个 owner 会各自留下页面，全局 cap 形同虚设。
+        // 这里也纳入回收；只跳过用户正在看/近期查看、以及最近 2 分钟被 AI 使用的标签。
         t.id !== this.activeTabId &&
         !(t.lastUserAt && now - t.lastUserAt < USER_KEEP_WINDOW) &&
         !(t.lastAgentAt && now - t.lastAgentAt < AGENT_USE_KEEP)
@@ -1124,12 +1125,36 @@ class BrowserAgentService {
   /** 新增标签页（可带初始 URL）；新建后自动激活。opts.agent=true 表示由 AI 会话创建；opts.owner=创建它的会话 id */
   async addTab(rawUrl?: string, opts?: { agent?: boolean; owner?: string; partition?: string }) {
     if (!this.hostWindow || this.hostWindow.isDestroyed()) return
+    const wantsAgent = !!opts?.agent
+    const wantedOwner = wantsAgent ? (opts?.owner || this.agentOwner || undefined) : undefined
+    if (wantsAgent) {
+      // 单个 agent 的 Space 最多保留 6 页，避免多开 MCP + 反复 newTab 把渲染进程和内存拖垮。
+      const MAX_AGENT_TABS = 6
+      const mine = this.tabs.filter((t) => t.agent && t.owner === wantedOwner)
+      while (mine.length >= MAX_AGENT_TABS) {
+        const oldest = mine.shift()
+        if (oldest) this.closeTab(oldest.id)
+      }
+      // 全局硬上限：先回收最久未活动的 AI 标签，不碰用户标签。
+      const MAX_TOTAL_TABS = 24
+      if (this.tabs.length >= MAX_TOTAL_TABS) {
+        const candidates = this.tabs
+          .filter((t) => t.agent)
+          .sort((a, b) => Number(a.lastAgentAt || 0) - Number(b.lastAgentAt || 0))
+        let need = this.tabs.length - MAX_TOTAL_TABS + 1
+        for (const t of candidates) {
+          if (need <= 0) break
+          this.closeTab(t.id)
+          need--
+        }
+      }
+    }
     const view = this.createTabView(opts?.partition || (opts?.owner?.startsWith('external:') ? EXTERNAL_PARTITION : BROWSER_PARTITION))
     const id = `tab-${Date.now()}-${this.seq++}`
     this.views.set(id, view)
     this.wcOwner.set(view.webContents.id, null)
-    const agent = !!opts?.agent
-    const owner = agent ? (opts?.owner || this.agentOwner || undefined) : undefined
+    const agent = wantsAgent
+    const owner = wantedOwner
     let label: string | undefined
     if (agent) {
       const key = owner || 'local'
@@ -1917,6 +1942,32 @@ class BrowserAgentService {
       if (owner && t.owner && t.owner !== owner) continue
       try { this.views.get(t.id)?.webContents.stop() } catch { /* 忽略 */ }
     }
+  }
+
+  /**
+   * 结束某个 agent 的浏览器 Space：关闭该 owner 创建的 AI 标签。
+   * `keep` 中的 label/tabId 会交还给用户（不再自动回收）。
+   */
+  closeOwnerTabs(owner: string, keep: string[] = []): { closed: number; kept: number } {
+    const key = String(owner || '')
+    if (!key) return { closed: 0, kept: 0 }
+    let closed = 0
+    let kept = 0
+    for (const t of this.tabs.slice()) {
+      if (!t.agent || t.owner !== key) continue
+      const label = t.label || t.id
+      if (keep.includes(label) || keep.includes(t.id)) {
+        t.agent = false
+        delete t.owner
+        t.lastUserAt = Date.now()
+        kept++
+      } else {
+        this.closeTab(t.id)
+        closed++
+      }
+    }
+    this.ownerLabelSeq.delete(key)
+    return { closed, kept }
   }
 
   /** 某个 webContents 是否属于浏览器 Agent 的标签（下载兜底据此让路，避免覆盖本模块的保存路径） */

@@ -53,6 +53,8 @@ import { prepareImageDataUrl } from '@/lib/image/prepareImage'
 
 export interface AgentRunDeps {
   getCurrentChat: () => Chat
+  /** 按 id 找聊天（切换会话 / 索引重建后仍能继续原聊天，不把新消息挂到当前聊天）。 */
+  getChatById?: (id: string) => Chat | undefined
   saveChats: () => void
   scrollToBottom: () => void
   scheduleAutoScroll: () => void
@@ -153,7 +155,7 @@ export function useAgentRun(deps: AgentRunDeps) {
    *   在 `v.turn` 真正推进到下一轮之前不投影任何状态；projection 再按 turn 兜底过滤。
    *   切模块后重新挂接运行中的会话（reconcile）不传，保持现有行为。
    */
-  const attachAgentToChat = (viewId: string, assistantMsg: ChatMessage, chatRef?: Chat, opts?: { startTurn?: number }) => {
+  const attachAgentToChat = (viewId: string, assistantMsg: ChatMessage, chatRef: Chat, opts?: { startTurn?: number }) => {
     // 本会话已有的订阅先退订（防止重复注册同一 viewId 的监听器）
     const existing = agentChatUnsubs.get(viewId)
     if (existing) { existing(); agentChatUnsubs.delete(viewId) }
@@ -251,7 +253,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       // 否则圆环会一直停在压缩前的旧值（用户看到的就是"压缩了但占用没变"）。
       // 等这一轮的第一个真实 tokenStats 回来（值变了）就把覆盖标记为已失效，圆环回到真实值。
       {
-        const owner = chatRef ?? getCurrentChat()
+        const owner = chatRef
         const cp: any = (owner as any)?.compaction
         if (cp && !cp.usageSeen) {
           const nowPrompt = Number(assistantMsg?.tokenStats?.promptTokens) || 0
@@ -272,7 +274,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       if (compaction && compaction.phase === 'done' && compaction.seq > notifiedCompactSeq) {
         notifiedCompactSeq = compaction.seq
         // 让圆环立刻反映压缩后的规模（记录当时的 promptTokens，用于判断"新 usage 是否已回来"）
-        const owner = chatRef ?? getCurrentChat()
+        const owner = chatRef
         if (owner && Number(compaction.tokensAfter) > 0) {
           ;(owner as any).compaction = {
             tokensAfter: Number(compaction.tokensAfter),
@@ -307,10 +309,10 @@ export function useAgentRun(deps: AgentRunDeps) {
           .catch(() => { /* 已在 onCancel 里收口（中止 turn） */ })
           .finally(() => { if (openAskId === q.askId) openAskId = null })
       }
-      projectTodos(chatRef ?? getCurrentChat(), v)
-      projectPlan(chatRef ?? getCurrentChat(), v)
-      projectPlanMode(chatRef ?? getCurrentChat(), v)
-      projectGoal(chatRef ?? getCurrentChat(), v)      // 服务端联网搜索（deepseek-responses）→ 消费 searchEvents 事件队列（按返回时间推进 UI）：
+      projectTodos(chatRef, v)
+      projectPlan(chatRef, v)
+      projectPlanMode(chatRef, v)
+      projectGoal(chatRef, v)      // 服务端联网搜索（deepseek-responses）→ 消费 searchEvents 事件队列（按返回时间推进 UI）：
       // reasoning 更新思考段，search/open/done 封口思考段并插入搜索/访问/结果单元，严格交错
       // （事件队列独立于 searchStatus：搜索前的推理事件也在此消费）
       if (v.searchEvents && v.searchEvents.length > consumedSearchEvents) {
@@ -532,6 +534,13 @@ export function useAgentRun(deps: AgentRunDeps) {
       }
     })
     agentChatUnsubs.set(viewId, unsub)
+  }
+
+  /** 停止把某个 agent 会话投影到聊天（切换走后释放监听，避免多个 MCP 会话长期驻留）。 */
+  const detachAgentFromChat = (viewId: string) => {
+    const unsub = agentChatUnsubs.get(String(viewId))
+    if (unsub) unsub()
+    agentChatUnsubs.delete(String(viewId))
   }
 
   /**
@@ -840,18 +849,40 @@ export function useAgentRun(deps: AgentRunDeps) {
       }
       return null
     }
-    const chat = getCurrentChat()
+    let chat = getCurrentChat()
+    const chatId = String(chat.id)
     // 清空聊天 / 切换会话可能发生在 create 的异步间隙里：以「发起这次任务时的最后一条消息」
     // 作为锚点，异步返回后若它已不在聊天里（被清空/被替换），说明本次任务已作废，
     // 不能再把迟到的 agent 会话挂到已清空的聊天上继续推理。
     const runAnchor = (chat.messages || [])[chat.messages.length - 1]
-    const runStillCurrent = () => !runAnchor || chat.messages.includes(runAnchor)
-    if (!runStillCurrent()) return null
+    const sameAnchor = (live: Chat) => !runAnchor
+      || live.messages.includes(runAnchor)
+      || (live.messages || []).some((m: any) =>
+        m?.role === runAnchor.role
+        && m?.timestamp === runAnchor.timestamp
+        && String(m?.content || '') === String(runAnchor.content || ''))
+    const runStillCurrent = () => {
+      // 切换会话不应作废原聊天任务；只有聊天被删除/清空/替换且锚点消息丢失才作废。
+      const live = deps.getChatById?.(chatId)
+        || (String(getCurrentChat()?.id || '') === chatId ? getCurrentChat() : undefined)
+      if (!live) return false
+      chat = live
+      return sameAnchor(chat)
+    }
+    const abortIfStale = () => {
+      if (runStillCurrent()) return false
+      try {
+        chat.isGenerating = false
+        saveChats()
+      } catch { /* 忽略 */ }
+      return true
+    }
+    if (abortIfStale()) return null
     try {
       // 多模态附图（上传的图片）：转成 data URL 字符串塞进 options（JSON 安全），
       // 主进程只在内存里持有，并在每次请求时挂回「带图的那条 user 消息」
       const taskImages = await toTaskImages(images)
-      if (!runStillCurrent()) return null
+      if (abortIfStale()) return null
       // 上下文窗口上限：与主页圆环同源解析（手填 > 已加载实例探测 > 记住值 > 模型上限 > 来源默认），
       // 交给主进程做请求前预算检查与主动压缩（P0 上下文压缩）
       const contextLimit = resolveLimitFor(store.AIconfig.llm, {
@@ -873,6 +904,8 @@ export function useAgentRun(deps: AgentRunDeps) {
         && !chat.planDecision
       const view = await agentBridge.create({
         ...options,
+        // 普通会话也遵守用户的思考强度设置；未显式开启时 Agent 循环仍保持 think=none。
+        allowThinking: String((options as any).llmConfig?.think || 'none').toLowerCase() !== 'none',
         // 智能体事件与聊天事件共用 chats/<chatId>/session.jsonl
         chatId: String(chat.id),
         ...(canResume
@@ -936,7 +969,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       return view
     } catch (e: any) {
       // 清空/切换聊天后异步启动才失败：这次任务已作废，不要再往已清空的聊天里写错误
-      if (!runStillCurrent()) return null
+      if (abortIfStale()) return null
       chat.isGenerating = false
       // 启动/发送失败兜底：占位消息若仍为空，补写错误原因（isExecuting 交由结束清理/对账复位）
       const ghost = chat.messages[chat.messages.length - 1]
@@ -1362,6 +1395,7 @@ export function useAgentRun(deps: AgentRunDeps) {
     agentSessionId,
     buildAgentProviderConfig,
     attachAgentToChat,
+    detachAgentFromChat,
     startAgentSessionInChat,
     handleAgentLoopMode,
     /** 网页端（局域网共享）智能体模式：主机侧执行，本端只下发任务 + 渲染事件 */

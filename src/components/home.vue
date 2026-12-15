@@ -69,23 +69,35 @@
               class="chat-group-head"
               :class="{ collapsed: element.collapsed }"
               :data-workspace="element.head.workspace"
-              :draggable="chatOrderMode === 'workspace' && !element.head.noWorkspace && !element.head.mcpGroup"
-              @dragstart.stop="!element.head.noWorkspace && !element.head.mcpGroup && onWorkspaceDragStart(element.head.workspace, $event)"
+              :draggable="chatOrderMode === 'workspace' && !element.head.noWorkspace && !element.head.mcpGroup && !element.head.externalGroup"
+              @dragstart.stop="!element.head.noWorkspace && !element.head.mcpGroup && !element.head.externalGroup && onWorkspaceDragStart(element.head.workspace, $event)"
               @dragover.prevent.stop
-              @drop.stop="!element.head.noWorkspace && !element.head.mcpGroup && onWorkspaceDrop(element.head.workspace)"
+              @drop.stop="!element.head.noWorkspace && !element.head.mcpGroup && !element.head.externalGroup && onWorkspaceDrop(element.head.workspace)"
               @dragend.stop="draggingWorkspace = ''"
               :title="(element.head.mcpGroup
                 ? (store.locales == 'zh' ? 'MCP 调用会话' : 'MCP sessions')
+                : element.head.externalGroup
+                ? (store.locales == 'zh' ? '插件导入的微信会话' : 'Plugin-imported WeChat sessions')
                 : (element.head.noWorkspace ? (store.locales == 'zh' ? '未选择工作区' : 'No workspace') : element.head.workspace))
                 + (store.locales == 'zh' ? ' · 点击折叠/展开' : ' · click to collapse/expand')"
               @click="toggleWorkspaceCollapsed(element.head.workspace)"
-              @contextmenu.prevent.stop="!element.head.noWorkspace && !element.head.mcpGroup && onChatNavContextMenu($event, null, element.head.workspace)"
+              @contextmenu.prevent.stop="onChatNavContextMenu($event, null, element.head.workspace)"
             >
               <i class="fa" :class="element.collapsed ? 'fa-folder-o' : 'fa-folder-open-o'"></i>
               <span class="chat-group-name">{{ element.head.label }}</span>
+              <span
+                v-if="element.head.runningCount"
+                class="chat-group-running"
+                :title="store.locales == 'zh'
+                  ? `${element.head.runningCount} 个会话正在运行`
+                  : `${element.head.runningCount} chats running`"
+              >
+                <i class="fa fa-circle-o-notch fa-spin"></i>
+                <span>{{ element.head.runningCount }}</span>
+              </span>
               <!-- 在该工作区下新建对话：分组头右侧的 +（消息数量后面） -->
               <span
-                v-if="!element.head.noWorkspace && !element.head.mcpGroup"
+                v-if="!element.head.noWorkspace && !element.head.mcpGroup && !element.head.externalGroup"
                 class="chat-group-add"
                 :title="store.locales == 'zh'
                   ? `在「${element.head.label}」工作区新建对话`
@@ -448,34 +460,7 @@
         <div 
           v-if="!isTeamChat && !chatHydrating"
           v-for="(message, index) in currentChat.messages.slice(historyStartIndex)" 
-          :key="String(message.timestamp || '') + '-' + index" 
-          v-memo="[
-            message.content,
-            message.reasoning,
-            message.executionUnitsVersion,
-            message.executionUnits?.length,
-            message.isExecuting,
-            message.streaming,
-            message.stopping,
-            message.tokenStats?.speed,
-            message.executionTime,
-            message.deliverables?.length,
-            message.webSearch?.status,
-            message.webSearch?.results?.length,
-            message.kbInfo?.relevantBlocks?.length,
-            message.agentStep,
-            currentChat.isGenerating,
-            currentChat.__windowed,
-            activeRecallKey,
-            expandedToolUnits,
-            closedToolUnits,
-            unfoldedTurns,
-            reasoningExpandedUnits,
-            liveStepPolicy,
-            liveStepExpanded,
-            stepPolicy,
-            store.locales
-          ]"
+          :key="message.timestamp || index" 
           class="message-item"
           :class="{
             'user-message': message.role === 'user',
@@ -632,38 +617,6 @@
               class="message-content"
               v-html="renderMarkdown(unitResultText(unit))"
             ></div>
-            <!-- 思考：单独收纳成可折叠的 Think 行，不混进工具过程 -->
-            <div
-              v-else-if="unit.stepType === 'reasoning'"
-              class="reasoning-step"
-              :class="{ 'reasoning-step-open': isReasoningExpanded(message.timestamp, unit.id || ui) }"
-            >
-              <div
-                class="reasoning-step-header"
-                :class="{ running: unit.status === 'running' }"
-                @click="toggleReasoningExpanded(message.timestamp, unit.id || ui)"
-              >
-                <i class="fa fa-lightbulb-o"></i>
-                <span class="reasoning-step-title">{{ unitLabel(unit) }}</span>
-                <span
-                  v-if="!isReasoningExpanded(message.timestamp, unit.id || ui) && reasoningSummary(unit)"
-                  class="reasoning-step-summary"
-                  :title="reasoningSummary(unit)"
-                >{{ reasoningSummary(unit) }}</span>
-                <span v-if="unit.status === 'running'" class="reasoning-step-status">
-                  <i class="fa fa-circle-o-notch fa-spin"></i>
-                </span>
-                <i
-                  class="fa reasoning-step-toggle"
-                  :class="isReasoningExpanded(message.timestamp, unit.id || ui) ? 'fa-chevron-up' : 'fa-chevron-down'"
-                ></i>
-              </div>
-              <div
-                v-if="isReasoningExpanded(message.timestamp, unit.id || ui)"
-                class="reasoning-step-body scoll"
-                v-html="renderMarkdown(unitResultText(unit))"
-              ></div>
-            </div>
             <!-- 运行中引导单元：和工具同一套行样式（图标 + 标题 · 摘要 + 展开），只是图标与标题不同 -->
             <div
               v-else-if="!isToolUnitClosed(message.timestamp, unit.id || ui)"
@@ -735,8 +688,8 @@
                   </template>
                   <template v-else>{{ unitArgsText(unit) }}</template>
                 </div>
-                <!-- 思考块：该 step 的模型思维链（流式，markdown 渲染；thinking 中闪烁） -->
-                <div v-else-if="unit.stepType === 'reasoning'" class="tool-reasoning-line scoll" :class="{ streaming: unit.status === 'running' }" v-html="renderMarkdown(unitResultText(unit))"></div>
+                <!-- 思考块：与普通步骤结果共用 tool-result-box，显示为「思考」步骤 -->
+                <div v-else-if="unit.stepType === 'reasoning'" class="tool-result-box tool-result-prose scoll" v-html="renderMarkdown(unitResultText(unit))"></div>
                 <!-- 计划/清单类工具：参数区省略；更新计划用 Markdown 渲染 -->
                 <div v-else-if="unit.description === 'update_plan'" class="tool-plan-line scoll" v-html="renderMarkdown(unitArgsText(unit))"></div>
                 <div v-else-if="unit.description === 'update_todo'" class="tool-plan-line scoll">{{ unitArgsText(unit) }}</div>
@@ -811,18 +764,17 @@
             </template>
           </div>
           
-          <!-- 深度思考（<think>…</think>）：折叠展示思考过程，不混入正文（Agent 时间线除外） -->
+          <!-- 深度思考：与普通步骤共用 tool-box 样式，标题为「思考」 -->
           <div
-            v-if="message.role === 'assistant' && renderedReasoning(message) && !(message.executionUnits && message.executionUnits.length)"
-            class="think-block"
-            :class="{ 'think-collapsed': isMsgThinkCollapsed(message) }"
+            v-if="message.role === 'assistant' && renderedReasoning(message) && !(message.executionUnits && message.executionUnits.length) && currentChat?.mcpOrigin !== true"
+            class="tool-box"
+            :class="{ 'tool-box-collapsed': isMsgThinkCollapsed(message) }"
           >
-            <div class="think-block-header" @click="toggleMsgThinkCollapsed(message)">
+            <div class="tool-box-header" @click="toggleMsgThinkCollapsed(message)">
               <i class="fa fa-lightbulb-o"></i>
-              <span>{{ store.locales == 'zh' ? '思考过程' : 'Thinking' }}</span>
-              <i class="fa think-toggle" :class="isMsgThinkCollapsed(message) ? 'fa-chevron-down' : 'fa-chevron-up'"></i>
+              <span class="tool-box-name">{{ store.locales == 'zh' ? '思考' : 'Think' }}</span>
             </div>
-            <div v-show="!isMsgThinkCollapsed(message)" class="think-block-body scoll" v-html="renderMarkdown(renderedReasoning(message))"></div>
+            <div v-show="!isMsgThinkCollapsed(message)" class="tool-result-box tool-result-prose scoll" v-html="renderMarkdown(renderedReasoning(message))"></div>
           </div>
           <!-- 消息内容：生成中（含 step 间停顿，用 isExecuting 判断而非 streaming）若时间线已有
                content 单元展示正文，则隐藏消息区避免重复；完成后（finalReplyDone 已移除最后一个
@@ -992,7 +944,7 @@
             @mouseleave="onChatNavMenuMouseLeave"
           >
             <!-- 右键工作区分组时：直接复用这个菜单，顶部多一项「在文件夹中显示」 -->
-            <div v-if="wsMenuWorkspace" class="menu-item chat-nav-ws-item" @click="revealWorkspaceInFolder">
+            <div v-if="wsMenuWorkspace && wsMenuWorkspace !== NO_WORKSPACE_GROUP && wsMenuWorkspace !== MCP_GROUP_KEY" class="menu-item chat-nav-ws-item" @click="revealWorkspaceInFolder">
               <i class="fa fa-folder-open-o"></i>
               <span class="menu-label">{{ store.locales == 'zh' ? '在文件夹中显示' : 'Show in folder' }}</span>
             </div>
@@ -1069,13 +1021,22 @@
               </div>
             </div>
 
-            <!-- 全局动作：导入微信等外部渠道的 agent 会话 -->
-            <div class="menu-divider"></div>
-            <div class="menu-item" @click="openExternalSessionsFromNavMenu">
-              <i class="fa fa-weixin"></i>
-              <span class="menu-label">{{ store.locales == 'zh' ? '导入外部会话' : 'Import external sessions' }}</span>
-            </div>
-
+            <!-- 右键分组头：整组归档 / 删除 -->
+            <template v-if="chatNavMenuChatIndex === null && wsMenuWorkspace && chatNavMenuGroupChats.length">
+              <div class="menu-divider"></div>
+              <div class="menu-item" @click="archiveGroupFromSidebarMenu">
+                <i class="fa fa-archive"></i>
+                <span class="menu-label">{{ store.locales === 'zh'
+                  ? `归档整组（${chatNavMenuGroupChats.length}）`
+                  : `Archive group (${chatNavMenuGroupChats.length})` }}</span>
+              </div>
+              <div class="menu-item menu-danger" @click="deleteGroupFromSidebarMenu">
+                <i class="fa fa-trash"></i>
+                <span class="menu-label">{{ store.locales === 'zh'
+                  ? `删除整组（${chatNavMenuGroupChats.length}）`
+                  : `Delete group (${chatNavMenuGroupChats.length})` }}</span>
+              </div>
+            </template>
             <!-- 在具体聊天行上右键时：归档 / 删除直接放在一级（高频操作，不折叠） -->
             <template v-if="chatNavMenuChatIndex !== null">
               <div class="menu-divider"></div>
@@ -2084,6 +2045,7 @@ import { useAgentRun } from '@/composables/useAgentRun'
 import { useBackLayer } from '@/composables/useBackLayer'
 import { BACK_ORDER } from '@/platform/backLayers'
 import { agentBridge } from '@/platform/agentBridge'
+import { mcpManager } from '@/platform/mcpManager'
 import { buildAgentAttachmentContext } from '@/shared/fileAttachmentContext'
 // 集群模式（多 Agent 协作）：成员 = Agent 预设引用（改预设即改成员），执行复用集群运行时
 import { agents as swarmAgents, swarmMode, settings as swarmSettings, debateRounds as swarmDebateRounds, setSwarmRunChatId, running as swarmRunning, swarmRunChatId } from '@/store/swarmState'
@@ -3136,7 +3098,7 @@ interface ChatListEntry {
   chat: Chat
   originalIndex: number
   /** 分组头信息（仅分组模式、且仅每组第一条有） */
-  head?: { workspace: string; label: string; noWorkspace?: boolean; mcpGroup?: boolean }
+  head?: { workspace: string; label: string; noWorkspace?: boolean; mcpGroup?: boolean; externalGroup?: boolean; runningCount?: number; totalCount?: number }
   /** 该工作区分组是否已折叠（分组头可见、会话隐藏） */
   collapsed?: boolean
 }
@@ -3145,6 +3107,8 @@ interface ChatListEntry {
 const NO_WORKSPACE_GROUP = '__no_workspace__'
 /** MCP 外部运行会话的虚拟分组（只用于折叠状态，不会被当成工作区路径）。 */
 const MCP_GROUP_KEY = '__mcp_sessions__'
+/** 外部导入（微信等）会话的虚拟分组。 */
+const EXTERNAL_GROUP_KEY = '__external_sessions__'
 
 const chatListEntries = computed<ChatListEntry[]>({
   get: () => {
@@ -3165,7 +3129,9 @@ const chatListEntries = computed<ChatListEntry[]>({
     const visible = searchQuery.value.trim() ? flat.filter((it) => isChatMatched(it.chat)) : flat
     // MCP 外部运行单独成组，不再散落在各工作区 / 无工作区里。
     const mcpItems = visible.filter((it) => it.chat.mcpOrigin === true)
-    const workspaceItems = visible.filter((it) => it.chat.mcpOrigin !== true)
+    // 插件（如微信）导入的外部会话也单独成组，避免混进工作区列表。
+    const externalItems = visible.filter((it) => it.chat.mcpOrigin !== true && !!(it.chat as any).externalSessionId)
+    const workspaceItems = visible.filter((it) => it.chat.mcpOrigin !== true && !(it.chat as any).externalSessionId)
     const groups = groupByWorkspace(
       workspaceItems,
       (it) => readChatWorkspace(it.chat, store.root),
@@ -3186,8 +3152,26 @@ const chatListEntries = computed<ChatListEntry[]>({
             workspace: MCP_GROUP_KEY,
             label: 'MCP',
             mcpGroup: true,
+            runningCount: mcpItems.filter((x) => x.chat.isGenerating === true).length,
+            totalCount: mcpItems.length,
           } : undefined,
           collapsed: mcpCollapsed,
+        })
+      })
+    }
+    if (externalItems.length) {
+      const externalCollapsed = collapsedWorkspaces.value.has(EXTERNAL_GROUP_KEY)
+      externalItems.forEach((it, i) => {
+        out.push({
+          ...asEntry(it),
+          head: i === 0 ? {
+            workspace: EXTERNAL_GROUP_KEY,
+            label: store.locales == 'zh' ? '微信' : 'WeChat',
+            externalGroup: true,
+            runningCount: externalItems.filter((x) => (x.chat as any).isGenerating === true).length,
+            totalCount: externalItems.length,
+          } : undefined,
+          collapsed: externalCollapsed,
         })
       })
     }
@@ -3198,7 +3182,13 @@ const chatListEntries = computed<ChatListEntry[]>({
       g.items.forEach((it, i) => {
         out.push({
           ...asEntry(it),
-          head: i === 0 ? { workspace: groupKey, label: g.label, noWorkspace: !g.workspace } : undefined,
+          head: i === 0 ? {
+            workspace: groupKey,
+            label: g.label,
+            noWorkspace: !g.workspace,
+            runningCount: g.items.filter((x) => x.chat.isGenerating === true).length,
+            totalCount: g.items.length,
+          } : undefined,
           collapsed: isCollapsed,
         })
       })
@@ -3489,6 +3479,19 @@ const hideContextMenu = () => {
  * 聊天列表（消息导航栏）右键：工具栏、列表空白处、聊天行都能打开「消息排列 + 排序」菜单。
  * 在聊天行上右键时传入该行索引，菜单底部会多一项「删除聊天」；输入框保留系统粘贴菜单。
  */
+/** 右键分组菜单作用到的会话（只统计根会话；MCP 组独立于工作区）。 */
+const chatNavMenuGroupChats = computed(() => {
+  const key = String(wsMenuWorkspace.value || '')
+  if (!key || chatNavMenuChatIndex.value !== null) return []
+  const roots = (chats.value || []).filter((c: any) => c && !c.parentId)
+  if (key === MCP_GROUP_KEY) return roots.filter((c: any) => c.mcpOrigin === true)
+  if (key === EXTERNAL_GROUP_KEY) return roots.filter((c: any) => c.mcpOrigin !== true && !!c.externalSessionId)
+  if (key === NO_WORKSPACE_GROUP) {
+    return roots.filter((c: any) => c.mcpOrigin !== true && !c.externalSessionId && !readChatWorkspace(c, store.root))
+  }
+  return roots.filter((c: any) => c.mcpOrigin !== true && !c.externalSessionId && readChatWorkspace(c, store.root) === key)
+})
+
 const onChatNavContextMenu = (e: MouseEvent, chatIndex: number | null = null, workspace = '') => {
   const target = e.target as HTMLElement | null
   if (!target) return
@@ -3853,6 +3856,9 @@ const historyStartIndex = computed(() => {
   if (!chat || expandedHistory.value[String(chat.id)]) return 0
   return Math.max(0, messages.length - HISTORY_VISIBLE_LIMIT)
 })
+/** 使用完整 messages 的绝对位置作为 key，窗口起点变化时旧消息 key 不变。 */
+const messageListKey = (message: any, visibleIndex: number): string =>
+  String(message?.timestamp || '') + '-' + (historyStartIndex.value + visibleIndex)
 const hiddenHistoryCount = computed(() => historyStartIndex.value)
 const canCollapseHistory = computed(() => {
   const chat = currentChat.value
@@ -8017,7 +8023,8 @@ const saveChats = () => {
   // MCP 运行中由主进程掌管写入；运行结束后允许渲染层把实时投影出的
   // executionUnits / tokenStats 落盘（否则刷新后只剩最终正文，丢失步骤与统计）。
   const loaded = chats.value.filter((chat: any) =>
-    chat && chat._lazy !== true && (chat.mcpOrigin !== true || chat.isGenerating !== true)
+    chat && chat._lazy !== true && (chat as any).__windowed !== true
+    && (chat.mcpOrigin !== true || chat.isGenerating !== true)
   )
   if (loaded.length) scheduleChatArchiveSave(loaded)
   localStorage.setItem('ai-chats-index', String(currentChatIndex.value))
@@ -8027,7 +8034,8 @@ const saveChats = () => {
 const onBeforeUnloadChatArchive = () => {
   flushChatDraft()
   const loaded = chats.value.filter((chat: any) =>
-    chat && chat._lazy !== true && (chat.mcpOrigin !== true || chat.isGenerating !== true)
+    chat && chat._lazy !== true && (chat as any).__windowed !== true
+    && (chat.mcpOrigin !== true || chat.isGenerating !== true)
   )
   if (loaded.length) flushChatArchiveSync(loaded)
 }
@@ -8036,7 +8044,13 @@ const onBeforeUnloadChatArchive = () => {
 // 自动在右侧栏建对应标签页；面板收起时自动展开并切过去。必须在 currentChat / saveChats
 // 定义之后注册（watch 会立即求值一次 getter）。
 watch(
-  () => [currentChat.value?.id, currentChat.value?.agentTodos, currentChat.value?.agentPlan, currentChat.value?.agentGoal, currentChat.value?.pendingPlanReview] as const,
+  () => [
+    currentChat.value?.id,
+    JSON.stringify(currentChat.value?.agentTodos || []),
+    currentChat.value?.agentPlan || '',
+    JSON.stringify(currentChat.value?.agentGoal || null),
+    JSON.stringify(currentChat.value?.pendingPlanReview || null),
+  ] as const,
   () => {
     ensureAgentDockTab('todos')
     ensureAgentDockTab('plan')
@@ -8074,6 +8088,42 @@ const onChatsChangedRemote = async () => {
       && (globalExecutionState.value.isExecuting || currentChat.value?.isGenerating === true)
     if (!busy) {
       if (Array.isArray(incoming) && incoming.length) {
+        // 新增 MCP 会话只做增量合并，不能整表重载：
+        // 重载会替换当前聊天并触发 chatHydrating 骨架，表现为当前会话闪一下。
+        const known = new Set((chats.value || []).map((c: any) => String(c?.id ?? '')))
+        const added = incoming.filter((c: any) => c && !known.has(String(c?.id ?? '')))
+        if (added.length && currentChat.value) {
+          const currentId = String(currentChat.value.id)
+          // 原地插入，不替换 chats 数组：替换数组会让当前会话的 computed /
+          // 消息容器在同一帧重新走一次挂载，视觉上就是闪一下。
+          chats.value.unshift(...added)
+          const idx = chats.value.findIndex((c: any) => String(c?.id ?? '') === currentId)
+          currentChatIndex.value = idx >= 0 ? idx : currentChatIndex.value
+          void nextTick(() => refreshRenderedMermaid())
+          return
+        }
+        // MCP 的启动/完成广播不应让普通会话整表重载。只把 MCP 的索引摘要
+        // 原地合并到列表；当前普通会话的 messages / DOM 完全不动。
+        if (currentChat.value?.mcpOrigin !== true) {
+          const oldById = new Map((chats.value || []).map((c: any) => [String(c?.id ?? ''), c]))
+          const onlyMcpChanges = incoming.every((c: any) => {
+            if (c?.mcpOrigin === true) return true
+            const old: any = oldById.get(String(c?.id ?? ''))
+            return !old || (old.archived === c.archived && old.isGenerating === c.isGenerating && old.title === c.title)
+          })
+          if (onlyMcpChanges && incoming.length === chats.value.length) {
+            for (const c of incoming) {
+              if (c?.mcpOrigin !== true) continue
+              const old: any = oldById.get(String(c.id))
+              if (!old) continue
+              const keepMessages = old.messages
+              const keepLazy = old._lazy
+              Object.assign(old, c, { messages: keepMessages, _lazy: keepLazy })
+            }
+            void nextTick(() => refreshRenderedMermaid())
+            return
+          }
+        }
         await loadChatsFromStorage()
         void nextTick(() => refreshRenderedMermaid())
       } else {
@@ -8093,6 +8143,9 @@ const onChatsChangedRemote = async () => {
 /** 老聊天「最大令牌数」一次性迁移标记（16000 是旧全局默认值） */
 const MAX_TOKENS_MIGRATION_KEY = 'ai-chats-max-tokens-migrated'
 const LEGACY_DEFAULT_MAX_TOKENS = 16_000
+/** 应用重启时发现的主进程 MCP 遗留会话；懒加载正文时也要把占位消息收口。 */
+const staleMcpChatIds = new Set<string>()
+let startupStaleReconciled = false
 
 /**
  * P1 懒加载：索引里的聊天只有 meta + messages: []。
@@ -8113,6 +8166,23 @@ async function hydrateChat(chat: any, opts?: { window?: boolean; windowBytes?: n
     _messageCount: undefined,
     _lastMessageAt: undefined,
     __windowed: opts?.window === true && full.__windowed !== false,
+  }
+  if (staleMcpChatIds.has(id)) {
+    staleMcpChatIds.delete(id)
+    merged.isGenerating = false
+    merged.online = false
+    merged.messages = (merged.messages || []).map((m: any) => {
+      if (m?.role !== 'assistant') return m
+      if (m.isExecuting !== true) return m
+      return {
+        ...m,
+        isExecuting: false,
+        streaming: false,
+        content: m.content || (store.locales == 'zh'
+          ? '（MCP 任务在应用重启时中断，请重新运行）'
+          : '(MCP task was interrupted by an app restart; please run it again)'),
+      }
+    })
   }
   chats.value.splice(index, 1, merged)
   return merged
@@ -8178,6 +8248,9 @@ async function hydrateAllChats(): Promise<void> {
 
 const loadChatsFromStorage = async () => {
   try {
+    // 新 MCP 会话通常插到索引最前面；如果只按数字下标恢复，当前会话会
+    // “被换”成刚插入的会话，连续新增多个时就会闪烁。优先按 id 恢复。
+    const currentIdBeforeReload = String(currentChat.value?.id || '')
     const indexInfo = await loadChatIndex()
     const loadedChats = (indexInfo.chats || []).map((chat: any) => ({
       ...chat,
@@ -8186,11 +8259,44 @@ const loadChatsFromStorage = async () => {
       _messageCount: Number(chat.messageCount) || 0,
       _lastMessageAt: Number(chat.lastMessageAt) || 0,
     }))
+    if (!startupStaleReconciled) {
+      startupStaleReconciled = true
+      // 进程已经重启，主进程里不可能还有 MCP run 存活；把索引里的“运行中”
+      // 先复位，避免首页/分组一直转圈。正文占位在 hydrate 时再收口。
+      for (const chat of loadedChats) {
+        if (chat?.mcpOrigin === true && chat.isGenerating === true) {
+          staleMcpChatIds.add(String(chat.id))
+          chat.isGenerating = false
+          chat.online = false
+          if (Array.isArray(chat.messages) && chat.messages.length) {
+            chat.messages = chat.messages.map((m: any) => m?.role === 'assistant' && m.isExecuting === true
+              ? {
+                  ...m,
+                  isExecuting: false,
+                  streaming: false,
+                  content: m.content || (store.locales == 'zh'
+                    ? '（MCP 任务在应用重启时中断，请重新运行）'
+                    : '(MCP task was interrupted by an app restart; please run it again)'),
+                }
+              : m)
+          }
+        } else if (chat?.isGenerating === true && !chat.activeRequestId) {
+          // 普通会话没有可续接的 requestId 也视为上次进程遗留，避免永久锁死。
+          chat.isGenerating = false
+          chat.online = false
+        }
+      }
+    }
     if (Array.isArray(loadedChats) && loadedChats.length) {
       chats.value = loadedChats
       // 恢复关闭前的聊天栏（卸载模块回来回到同一栏）
       const savedIdx = parseInt(localStorage.getItem('ai-chats-index') || '0', 10)
-      currentChatIndex.value = Number.isFinite(savedIdx) ? Math.min(Math.max(savedIdx, 0), chats.value.length - 1) : 0
+      const currentById = currentIdBeforeReload
+        ? chats.value.findIndex((c: any) => String(c?.id || '') === currentIdBeforeReload)
+        : -1
+      currentChatIndex.value = currentById >= 0
+        ? currentById
+        : (Number.isFinite(savedIdx) ? Math.min(Math.max(savedIdx, 0), chats.value.length - 1) : 0)
       // 只加载当前聊天正文；其它会话留在索引里，避免启动时把几十 MB 全部读入
       chatHydrating.value = true
       // 先让骨架完成一帧，再进入主进程的全量回放；大会话不会白屏。
@@ -8346,6 +8452,9 @@ const loadChatsFromStorage = async () => {
         try { localStorage.setItem(MAX_TOKENS_MIGRATION_KEY, '1') } catch { /* 隐私模式忽略 */ }
         if (maxTokensLifted) saveChats()
       }
+      // 当前打开的遗留 MCP 会话在 hydrate 时已收口，把它写回索引/日志；
+      // 其余懒加载会话的索引标记已先复位，不影响本轮保存。
+      if (staleMcpChatIds.size === 0) saveChats()
     }
   } catch (e) {
     console.error('加载聊天记录失败:', e)
@@ -8612,6 +8721,65 @@ const archiveChatFromSidebarMenu = async () => {
       ? '已归档：该聊天已从列表隐藏。需要找回时，在聊天列表上右键勾选「显示已归档的聊天」'
       : 'Archived: hidden from the chat list. Right-click the list and enable “Show archived chats” to find it again.')
   }
+}
+
+/** 右键分组头：归档已完成的会话；运行中的会话跳过，不阻塞整组操作。 */
+const archiveGroupFromSidebarMenu = async () => {
+  const candidates = chatNavMenuGroupChats.value.filter((c: any) => c && c.archived !== true)
+  const running = candidates.filter((c: any) => c.isGenerating === true)
+  const targets = candidates.filter((c: any) => c.isGenerating !== true)
+  hideChatNavMenu()
+  if (!targets.length) {
+    ElMessage.warning(store.locales == 'zh'
+      ? '该组没有已完成的会话可归档'
+      : 'No finished chats to archive in this group.')
+    return
+  }
+  for (const target of targets) {
+    const id = String(target.id)
+    let chat: any = chats.value.find((c: any) => String(c?.id) === id)
+    if (!chat) continue
+    if (chat._lazy === true) chat = await hydrateChat(chat)
+    chat.archived = true
+  }
+  saveChats()
+  if (running.length) {
+    ElMessage.info(store.locales == 'zh'
+      ? `已归档 ${targets.length} 个已完成会话，跳过 ${running.length} 个运行中会话`
+      : `Archived ${targets.length} finished chats; skipped ${running.length} running chats.`)
+  }
+}
+
+/** 右键分组头：删除已完成的会话；运行中的会话保留，避免主进程收尾又写回。 */
+const deleteGroupFromSidebarMenu = async () => {
+  const all = chatNavMenuGroupChats.value.slice()
+  const running = all.filter((c: any) => c?.isGenerating === true)
+  const targets = all.filter((c: any) => c?.isGenerating !== true)
+  hideChatNavMenu()
+  if (!targets.length) {
+    ElMessage.warning(store.locales == 'zh'
+      ? '该组只有运行中的会话，没有可删除的已完成会话'
+      : 'This group only has running chats; nothing finished to delete.')
+    return
+  }
+  const count = targets.length
+  try {
+    await ElMessageBox.confirm(
+      store.locales == 'zh'
+        ? `确定删除 ${count} 个已完成会话吗？${running.length ? `（跳过 ${running.length} 个运行中会话）` : ''}`
+        : `Delete ${count} finished chats?${running.length ? ` (${running.length} running chats will be kept.)` : ''}`,
+      store.locales == 'zh' ? '提示' : 'Confirm',
+      { confirmButtonText: store.locales == 'zh' ? '确定' : 'OK', cancelButtonText: store.locales == 'zh' ? '取消' : 'Cancel', type: 'warning' },
+    )
+  } catch { return }
+  const selectedId = String(currentChat.value?.id || '')
+  const ids = new Set(targets.map((c: any) => String(c.id)))
+  chats.value = (chats.value || []).filter((c: any) => !ids.has(String(c?.id)))
+  for (const id of ids) void deleteChatById(id)
+  if (!chats.value.length) chats.value = [createNewChatData()]
+  const nextIndex = selectedId ? chats.value.findIndex((c: any) => String(c?.id) === selectedId) : -1
+  currentChatIndex.value = nextIndex >= 0 ? nextIndex : 0
+  saveChats()
 }
 
 /** 显示 / 隐藏已归档的聊天（只影响列表筛选，不改排序与保存位置） */
@@ -9294,16 +9462,19 @@ const reasoningEffortOptions = computed(() => {
   return [
     { value: 'none', label: zh ? '关闭' : 'Off', title: zh ? '直接作答，不做深度思考（最快、最省 token）' : 'Answer directly, no deep reasoning (fastest, cheapest)' },
     { value: 'low', label: zh ? '低' : 'Low', title: zh ? '轻度思考：只对复杂问题多推理几步' : 'Light reasoning: a few extra steps on hard questions' },
-    { value: 'medium', label: zh ? '中' : 'Medium', title: zh ? '中等思考：平衡速度与质量' : 'Balanced reasoning between speed and quality' },
     { value: 'high', label: zh ? '高' : 'High', title: zh ? '深度思考：更慢，但复杂任务更稳' : 'Deep reasoning: slower, steadier on complex tasks' },
     { value: 'max', label: zh ? '最高' : 'Max', title: zh ? '最大推理预算：最慢，适合难题（后端支持才生效）' : 'Largest reasoning budget: slowest, for hard problems (if supported)' },
   ] as const
 })
 /** 本聊天实际生效的思考强度（本聊天覆盖 > 全局设置 > none） */
-const effectiveReasoningEffort = computed(() => String(currentChat.value?.config?.reasoningEffort || store.AIconfig.llm.think || 'none'))
+const effectiveReasoningEffort = computed(() => {
+  const raw = String(currentChat.value?.config?.reasoningEffort || store.AIconfig.llm.think || 'none')
+  return raw === 'medium' ? 'high' : raw
+})
 /** 全局设置的档位名（用于「恢复跟随」的提示） */
 const globalReasoningLabel = computed(() => {
-  const v = String(store.AIconfig.llm.think || 'none')
+  const raw = String(store.AIconfig.llm.think || 'none')
+  const v = raw === 'medium' ? 'high' : raw
   return reasoningEffortOptions.value.find((o) => o.value === v)?.label || v
 })
 /** 设置本聊天的思考强度；传 null = 清除覆盖、恢复跟随设置页 */
@@ -9419,6 +9590,7 @@ const sendMessage = async (opts?: { forceNewTurn?: boolean }) => {
 const {
   buildAgentProviderConfig,
   attachAgentToChat,
+  detachAgentFromChat,
   startAgentSessionInChat,
   handleAgentLoopMode,
   handleAgentPresetMode,
@@ -9431,6 +9603,7 @@ const {
   resetAllAgentSessions,
   disposeAgentRun,
 } = useAgentRun({  getCurrentChat: () => currentChat.value,
+  getChatById: (id: string) => (chats.value || []).find((c: any) => String(c?.id) === String(id)),
   saveChats,
   scrollToBottom,
   scheduleAutoScroll,
@@ -9455,7 +9628,7 @@ const {
 // 复用普通智能体的步骤投影（思考/工具/正文）实时刷新，而不是等最终回复。
 // 记录“挂到哪个 chat 对象”而不只是 chatId：chats-changed 会替换数组对象，
 // 只按 id 去重会让镜像继续更新旧对象，新打开/新渲染的 MCP 会话看不到步骤。
-const mcpMirrorAttached = new Map<string, { chat: any; viewId: string }>()
+const mcpMirrorAttached = new Map<string, { chat: any; viewId: string; timer?: ReturnType<typeof setTimeout> | null }>()
 const attachOneMcpMirror = async (chat: any) => {
   // 索引里的 MCP 会话是懒加载项：必须先补齐正文，否则 attach 后的步骤/统计
   // 会被 saveChats 的 _lazy 过滤跳过，刷新后又只剩最终正文。
@@ -9463,50 +9636,149 @@ const attachOneMcpMirror = async (chat: any) => {
     chat = await hydrateChat(chat)
   }
   const viewId = String(chat?.agentSessionId || '')
-  if (!chat?.mcpOrigin || !viewId || chat.isGenerating === false) return
+  if (!chat?.mcpOrigin || !viewId) return
   const attached = mcpMirrorAttached.get(String(chat.id))
   if (attached && attached.chat === chat && attached.viewId === viewId) return
+  if (attached?.timer) clearTimeout(attached.timer)
   let assistant: any = [...(chat.messages || [])].reverse().find((m: any) => m?.role === 'assistant')
   if (!assistant) {
     assistant = { role: 'assistant', content: '', timestamp: Date.now(), isExecuting: true, streaming: false, executionType: 'skill' }
     chat.messages = [...(chat.messages || []), assistant]
   }
   assistant.agentViewId = viewId
-  mcpMirrorAttached.set(String(chat.id), { chat, viewId })
-  try {
-    const view = await agentBridge.restore(viewId)
-    if (!view || (view.status !== 'running' && view.status !== 'stopping')) {
-      // 主进程可能还没创建完：稍后重试；已结束则不要挂镜像，
-      // 否则 useAgentRun 会把“没有 running 事件的 idle”误收口成执行中断。
-      mcpMirrorAttached.delete(String(chat.id))
-      if (chat.isGenerating === true) setTimeout(() => { void attachAllMcpMirrors() }, 500)
-      return
+  const entry: { chat: any; viewId: string; timer?: ReturnType<typeof setTimeout> | null; fallbackTried?: boolean; revision?: number } = { chat, viewId, timer: null, fallbackTried: false, revision: 0 }
+  mcpMirrorAttached.set(String(chat.id), entry)
+  const tick = async () => {
+    if (mcpMirrorAttached.get(String(chat.id)) !== entry) return
+    try {
+      const snap: any = await mcpManager.getAgentSnapshot(viewId, entry.revision || 0)
+      if (mcpMirrorAttached.get(String(chat.id)) !== entry) return
+      if (!snap) {
+        if (!entry.fallbackTried && chat.isGenerating === true) {
+          entry.fallbackTried = true
+          try {
+            const view = await agentBridge.restore(viewId)
+            if (view && (view.status === 'running' || view.status === 'stopping')) {
+              attachAgentToChat(viewId, assistant, chat)
+              agentBridge.refresh(viewId)
+            }
+          } catch { /* 旧主进程不支持 snapshot 时走桥接回退 */ }
+        }
+        entry.timer = setTimeout(() => { void tick() }, 800)
+        return
+      }
+      // 双保险：只允许当前会话、且 chat_id 对得上的快照落地，避免后台 run
+      // 因索引/对象切换被投到当前会话。
+      if (String(currentChat.value?.id || '') !== String(chat.id)
+        || (snap.chat_id && String(snap.chat_id) !== String(chat.id))) {
+        entry.timer = null
+        mcpMirrorAttached.delete(String(chat.id))
+        return
+      }
+      const incoming = Array.isArray(snap.units)
+        ? snap.units.map((u: any) => { const { _rev, ...rest } = u; return rest })
+        : []
+      if (snap.full || !entry.revision) {
+        if (incoming.length) assistant.executionUnits = incoming
+        else if (!Array.isArray(assistant.executionUnits)) assistant.executionUnits = []
+      } else if (incoming.length) {
+        if (!Array.isArray(assistant.executionUnits)) assistant.executionUnits = []
+        for (const unit of incoming) {
+          const index = assistant.executionUnits.findIndex((u: any) => String(u.id) === String(unit.id))
+          if (index >= 0) assistant.executionUnits[index] = unit
+          else assistant.executionUnits.push(unit)
+        }
+      }
+      if (Number(snap.revision) > 0) entry.revision = Number(snap.revision)
+      if (snap.plan !== undefined && chat.agentPlan !== snap.plan) chat.agentPlan = snap.plan
+      if (Array.isArray(snap.todos)) {
+        const nextTodos = JSON.stringify(snap.todos)
+        if (JSON.stringify(chat.agentTodos || []) !== nextTodos) chat.agentTodos = snap.todos
+      }
+      if (snap.goal !== undefined && JSON.stringify(chat.agentGoal ?? null) !== JSON.stringify(snap.goal)) chat.agentGoal = snap.goal
+      assistant.executionTime = snap.endedAt ? Math.max(0, snap.endedAt - snap.startedAt) : Math.max(0, Date.now() - snap.startedAt)
+      assistant.model = assistant.model || ''
+      if (snap.output) assistant.content = snap.output
+      assistant.isExecuting = snap.status === 'running' || snap.status === 'queued'
+      assistant.streaming = assistant.isExecuting
+      if (snap.lastUsage) {
+        const usage = snap.lastUsage
+        const promptTokens = Number(usage.promptTokens) || snap.promptTotal || 0
+        const completionTokens = Number(usage.completionTokens) || snap.completionTotal || 0
+        const totalTokens = Number(usage.totalTokens) || promptTokens + completionTokens
+        const genMs = Number(snap.lastGenMs) > 0 ? Number(snap.lastGenMs) : Math.max(0, Date.now() - snap.startedAt)
+        assistant.tokenStats = {
+          promptTokens,
+          completionTokens,
+          totalTokens,
+          duration: genMs,
+          ...(Number(snap.lastTtftMs) > 0 ? { ttftMs: Number(snap.lastTtftMs) } : {}),
+        }
+      }
+      if (assistant.isExecuting) {
+        chat.isGenerating = true
+        chat.online = true
+        entry.timer = setTimeout(() => { void tick() }, 500)
+      } else {
+        chat.isGenerating = false
+        chat.online = false
+        entry.timer = null
+      }
+    } catch {
+      // 旧主进程没有 agentMcp:snapshot：回退到 agentBridge，保证 MCP 步骤仍能显示。
+      if (!entry.fallbackTried && chat.isGenerating === true) {
+        entry.fallbackTried = true
+        try {
+          const view = await agentBridge.restore(viewId)
+          if (view && (view.status === 'running' || view.status === 'stopping')) {
+            attachAgentToChat(viewId, assistant, chat)
+            agentBridge.refresh(viewId)
+          }
+        } catch { /* ignore */ }
+      }
+      entry.timer = null
     }
-    attachAgentToChat(viewId, assistant, chat)
-    agentBridge.refresh(viewId)
-  } catch (e) {
-    mcpMirrorAttached.delete(String(chat.id))
-    console.warn('[home] attach MCP mirror failed:', e)
+  }
+  void tick()
+}
+const detachOtherMcpMirrors = (keepChatId: string) => {
+  for (const [id, entry] of mcpMirrorAttached) {
+    if (id === keepChatId) continue
+    if (entry.timer) clearTimeout(entry.timer)
+    detachAgentFromChat(entry.viewId)
+    mcpMirrorAttached.delete(id)
   }
 }
-const attachAllMcpMirrors = async () => {
-  for (const chat of (chats.value || []) as any[]) {
-    if (chat?.mcpOrigin === true && chat.isGenerating !== true) mcpMirrorAttached.delete(String(chat.id))
-  }
-  const running = (chats.value || []).filter((c: any) => c?.mcpOrigin === true && c?.isGenerating === true)
-  // 并行挂接：同时开多个 MCP 时，串行 hydrate 会让后面的会话迟迟没有步骤。
-  await Promise.all(running.map((chat) => attachOneMcpMirror(chat)))
+/**
+ * 只给当前打开的 MCP 会话挂实时投影。8 个 MCP 同时跑时，若全部挂载，
+ * 每个 step / 工具结果都会复制进渲染层；这是界面 OOM 的主要来源。
+ * 切到哪个会话再挂哪个，其它会话只保留主进程日志。
+ */
+const attachCurrentMcpMirror = async () => {
+  const chat: any = currentChat.value
+  // 即使索引里的 isGenerating 暂时滞后，只要当前是 MCP 会话就继续轮询；
+  // snapshot 会给出真实 run 状态，避免“主进程在推理、前端一直没反应”。
+  const keep = chat?.mcpOrigin === true ? String(chat.id) : ''
+  void mcpManager.setAgentFocus(keep ? String(chat?.agentSessionId || '') : null)
+  // 后台 MCP 的 token 流只保留在主进程；否则 8 个任务每秒都会把 chunk/工具事件
+  // 推进 Vue 响应式对象，导致界面卡死。切到哪个会话，就解除哪个会话的静音。
+  agentBridge.setMutedSessions(
+    (chats.value || [])
+      .filter((c: any) => c?.mcpOrigin === true && c?.isGenerating === true && String(c.id) !== keep)
+      .map((c: any) => String(c.agentSessionId || ''))
+      .filter(Boolean),
+  )
+  detachOtherMcpMirrors(keep)
+  if (!keep) return
+  await attachOneMcpMirror(chat)
 }
 watch(
-  () => (chats.value || [])
-    .filter((c: any) => c?.mcpOrigin === true)
-    .map((c: any) => `${c.id}:${c.isGenerating ? 1 : 0}:${c._lazy ? 1 : 0}`)
-    .join('|'),
-  () => { void attachAllMcpMirrors() },
+  () => [currentChat.value?.id, currentChat.value?.isGenerating, (currentChat.value as any)?._lazy] as const,
+  () => { void attachCurrentMcpMirror() },
   { immediate: true },
 )
-// chats-changed 会用新数组/新对象替换会话；只比较 id 不会触发，这里补一层对象引用监听。
-watch(() => chats.value, () => { void attachAllMcpMirrors() }, { flush: 'post' })
+// chats-changed 会用新数组/新对象替换会话；对象替换后重新挂当前会话。
+watch(() => chats.value, () => { void attachCurrentMcpMirror() }, { flush: 'post' })
 
 /** Agent 预设模式发送：已迁移到 agent 循环 + 统一工具注册表（useAgentRun.handleAgentPresetMode）。
  *   systemPrompt = 预设提示（角色 + 知识库能力说明），能力槽 → 工具白名单，
@@ -12350,6 +12622,7 @@ const workflowNodeIcons: Record<string, string> = {
 
 const unitToolIcon = (unit: any): string => {
   if (unit.stepType === 'content') return 'fa-lightbulb-o'
+  if (unit.stepType === 'reasoning') return 'fa-lightbulb-o'
   // 运行中引导与工具共用行样式，靠图标 + 标题区分
   if (unit.stepType === 'guidance') return 'fa-bullhorn'
   const toolName = unit.description
@@ -12863,14 +13136,19 @@ const setLiveStepMode = (mode: string) => {
 
 /** 运行中是否只显示当前一步（用户点开过程后临时完整显示）。 */
 const isLiveStepCollapsed = (message: any): boolean => {
-  if (liveStepPolicy.value !== 'current' || !message?.isExecuting) return false
+  if (currentChat.value?.isGenerating !== true || liveStepPolicy.value !== 'current' || !message?.isExecuting) return false
   const units = message?.executionUnits || []
   if (units.length <= 1) return false
   return liveStepExpanded.value[String(Number(message?.timestamp) || 0)] !== true
 }
 
 const showLiveStepHeader = (message: any): boolean => {
-  return liveStepPolicy.value === 'current' && !!message?.isExecuting && (message?.executionUnits?.length || 0) > 1
+  // 以聊天级 isGenerating 作为最终闸门：MCP 消息的 isExecuting 可能因快照/重启残留，
+  // 不能因此一直显示「运行中 · 收起过程」。
+  return currentChat.value?.isGenerating === true
+    && liveStepPolicy.value === 'current'
+    && !!message?.isExecuting
+    && (message?.executionUnits?.length || 0) > 1
 }
 
 const toggleLiveStepExpanded = (message: any) => {
@@ -12983,8 +13261,8 @@ const turnFoldLabel = (message: any): string => {
  */
 const filteredDisplayUnits = (message: any): any[] => {
   const units = (message?.executionUnits || []) as any[]
-  if (stepPolicy.value.settledReasoningPreview) return units
-  return units.filter((u) => !(u?.stepType === 'reasoning' && u.status !== 'running'))
+  // 推理也是普通步骤：展开后必须能看到已完成的思考，不能按旧“简洁档”直接隐藏。
+  return units
 }
 
 /**
@@ -13967,6 +14245,21 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
 .chat-group-head.collapsed { opacity: 0.85; }
 .chat-group-head > i { font-size: 11px; color: #f0b429; flex-shrink: 0; }
 .chat-group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 分组头右侧运行计数：只在该组有会话正在生成时出现 */
+.chat-group-running {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  height: 15px;
+  border-radius: 7px;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--fontActiveColor);
+  background: color-mix(in srgb, var(--fontActiveColor) 12%, transparent);
+}
+.chat-group-running i { font-size: 9px; }
 /* 分组头右侧的新建按钮：与条数同一行，悬停高亮；点击只在本工作区下开新对话 */
 .chat-group-add {
   flex-shrink: 0;

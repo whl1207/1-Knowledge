@@ -250,6 +250,20 @@ function removeSummary(id: string): void {
   scheduleIndexWrite()
 }
 
+/** 只改索引摘要（用于 MCP 完成后的自动归档，避免为了一个 archived 字段加载整份聊天）。 */
+export async function patchChatIndex(id: string, patch: Record<string, any>): Promise<boolean> {
+  const map = await ensureIndex()
+  const key = String(id || '')
+  const old = map.get(key)
+  if (!old) return false
+  const next = { ...old, ...patch }
+  const changed = Object.keys(patch).some((k) => old[k] !== next[k])
+  if (!changed) return false
+  map.set(key, next)
+  await writeIndexNow()
+  return true
+}
+
 async function ensureIndex(): Promise<Map<string, any>> {
   if (indexMap) return indexMap
   try {

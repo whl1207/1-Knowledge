@@ -103,6 +103,8 @@ import {
 // ---------------------------------------------------------------------------
 
 let broadcast: ((ev: AgentEvent) => void) | null = null
+/** 可选的广播过滤（MCP 只把当前打开的会话事件送到渲染层）。 */
+let broadcastFilter: ((ev: AgentEvent) => boolean) | null = null
 
 /** 附加订阅者（局域网访客 SSE 等）：与桌面广播并行接收同一事件流 */
 const extraSubscribers = new Set<(ev: AgentEvent) => void>()
@@ -110,6 +112,10 @@ const extraSubscribers = new Set<(ev: AgentEvent) => void>()
 /** 设置 agent 事件广播（main/index.ts 在 app ready 时注入） */
 export function setAgentBroadcast(fn: ((ev: AgentEvent) => void) | null): void {
   broadcast = fn
+}
+
+export function setAgentBroadcastFilter(fn: ((ev: AgentEvent) => boolean) | null): void {
+  broadcastFilter = fn
 }
 
 /**
@@ -141,7 +147,7 @@ export function subscribeAgentEvents(fn: (ev: AgentEvent) => void): () => void {
 /** 分发一条事件到广播与全部订阅者（订阅者异常不影响其它订阅者） */
 function dispatchEvent(ev: AgentEvent): void {
   try {
-    broadcast?.(ev)
+    if (!broadcastFilter || broadcastFilter(ev)) broadcast?.(ev)
   } catch (e) {
     console.error('[agent-loop] 广播监听器异常:', e)
   }
@@ -1867,12 +1873,15 @@ class AgentImpl implements AgentControl {
       // 摘要是一次独立 LLM 调用、可能要几十秒：把流式字数节流转成进度事件，
       // 卡片上就能显示「正在压缩上下文…（已生成 N 字）」，而不是只有一个转圈。
       let lastEmit = 0
+      // 摘要请求绝不能继承聊天窗口的 256k 输出预算：vLLM 等严格服务端会把
+      // prompt + max_tokens 一起算进上下文，摘要请求反而容易因超限失败。
+      const summaryMaxTokens = Math.max(1024, Math.min(8192, Number(this.options.llmConfig?.maxTokens) || 8192))
       const text = await runLlmOnce({
         prompt,
         systemPrompt: COMPACT_SYSTEM_PROMPT,
         provider: this.options.provider,
         config: this.options.config,
-        llmConfig: this.options.llmConfig,
+        llmConfig: { ...this.options.llmConfig, maxTokens: summaryMaxTokens },
         label: '上下文压缩',
         onAssistantDelta: (chars) => {
           const now = Date.now()
@@ -2106,7 +2115,12 @@ class AgentImpl implements AgentControl {
     }
     // Agent/批量工具循环强制关闭深度思考：thinking 模式下（尤其 GPUStack 畸形输出：缺 <think> 开标签、
     // 思考以正文流出）会把思考内容混入/挤掉正文，导致最终无正文结果。home 单轮问答仍由全局推理强度控制。
-    const llmConfig = { ...(this.options.llmConfig || {}), think: 'none' }
+    const llmConfig = {
+      ...(this.options.llmConfig || {}),
+      think: this.options.allowThinking === true
+        ? ((this.options.llmConfig as any)?.think || 'high')
+        : 'none',
+    }
     // 工具参数（尤其 write_file 的大段 content）被 max_tokens 截断时，临时提高本步输出上限再试；
     // 仅限制在 32768 内，避免超过模型/网关输出上限直接 400。
     if (this.maxTokensBoost > 0) {

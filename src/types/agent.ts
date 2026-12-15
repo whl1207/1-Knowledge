@@ -142,6 +142,12 @@ export interface AgentOptions {
    */
   contextCompact?: boolean
   /**
+   * 是否允许 Agent 循环开启深度思考（默认 false）。
+   * MCP 可通过 reasoning_effort 显式开启；普通智能体仍沿用强制关闭，
+   * 避免 thinking 输出挤掉正文。
+   */
+  allowThinking?: boolean
+  /**
    * 估算校准系数（真实 token 计数 / 字符启发式估算）：渲染层按「来源 + 模型」记住上次实测值
    * 后回传，主进程用它修正请求前预算（本地后端 Ollama / LM Studio 的 tokenizer 与估算口径
    * 差异可达 ±30%，不校准会系统性低估 → 压缩触发太晚）。缺省 1；运行时主进程还会继续自校准。

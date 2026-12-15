@@ -262,9 +262,28 @@ function createView(id: string, label?: string): AgentSessionView {
   }
 }
 
+/** 实时桥接只保留 UI 需要的工具结果摘要，避免多个 MCP 会话把整页网页文本都驻留内存。 */
+function capBridgeValue(value: any, budget = 20_000): any {
+  if (value == null) return value
+  if (typeof value === 'string') return value.length > budget ? `${value.slice(0, budget)}…` : value
+  if (typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.slice(0, 50).map((v) => capBridgeValue(v, Math.max(1000, Math.floor(budget / 4))))
+  const out: any = {}
+  let left = budget
+  for (const [k, v] of Object.entries(value).slice(0, 50)) {
+    if (left <= 0) break
+    const next = capBridgeValue(v, Math.max(1000, Math.min(left, 6000)))
+    out[k] = next
+    left -= typeof next === 'string' ? next.length : 1000
+  }
+  return out
+}
+
 class AgentBridge {
   private sessions = new Map<string, AgentSessionView>()
   private listeners = new Set<Listener>()
+  /** 后台 MCP 会话：不把流式事件投影进渲染层，切到该会话时再恢复。 */
+  private mutedSessions = new Set<string>()
   private unsub: (() => void) | null = null
   /** 工具参数流式节流（长内容写入时合并通知，避免每 chunk 全量重渲染卡顿） */
   private toolArgsTimer: ReturnType<typeof setTimeout> | null = null
@@ -318,6 +337,11 @@ class AgentBridge {
 
   get(id: string): AgentSessionView | undefined {
     return this.sessions.get(id)
+  }
+
+  /** 设置后台静音会话（只影响渲染层投影，不影响主进程执行）。 */
+  setMutedSessions(ids: string[]): void {
+    this.mutedSessions = new Set((Array.isArray(ids) ? ids : []).map(String).filter(Boolean))
   }
 
   /** 外部挂接（如 MCP 会话镜像）恢复后手动触发一次投影通知。 */
@@ -602,6 +626,7 @@ class AgentBridge {
   }
 
   private onEvent(ev: AgentEvent): void {
+    if (this.mutedSessions.has(String(ev.agentId))) return
     let deferNotify = false
     let view = this.sessions.get(ev.agentId)
     if (!view) {
@@ -662,6 +687,7 @@ class AgentBridge {
           toolCalls: [],
           startTime: Date.now(),
         })
+        if (view.steps.length > 500) view.steps.splice(0, view.steps.length - 500)
         break
       case 'agent/step-end': {
         const s = this.lastStep(view)
@@ -786,10 +812,10 @@ class AgentBridge {
         const tc = this.findToolCall(view, String(ev.payload.callId || ''))
         if (tc) {
           tc.status = ev.payload.ok ? 'success' : 'error'
-          tc.result = ev.payload.value
-          tc.error = ev.payload.error
+          tc.result = capBridgeValue(ev.payload.value)
+          tc.error = String(ev.payload.error || '').slice(0, 8000)
           // UI 专用：编辑类工具的差异预览（不含在 result/value 里，不进模型上下文）
-          if (ev.payload.preview) tc.preview = ev.payload.preview
+          if (ev.payload.preview) tc.preview = capBridgeValue(ev.payload.preview, 8000)
           // 优先用主进程真实结束时间；旧日志/旧主进程没有该字段时才用到达时间。
           if (Number(ev.payload.startedAt) > 0) tc.startTime = Number(ev.payload.startedAt)
           tc.endTime = Number(ev.payload.endedAt) > 0 ? Number(ev.payload.endedAt) : Date.now()

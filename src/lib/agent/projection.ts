@@ -7,6 +7,7 @@
  */
 
 import { coerceTodoList } from '@/shared/agentTodo'
+import { projectionUnitEquals } from '@/shared/projectionProtocol'
 
 /** 步骤时间线投影结果 */
 export interface StepProjectionResult {
@@ -148,6 +149,7 @@ export function projectStepsToUnits(msg: any, v: any, opts?: StepProjectionOptio
   }
   const indexById = new Map<string, number>()
   for (let i = 0; i < existing.length; i++) indexById.set(String(existing[i]?.id ?? ''), i)
+  let changedUnits = 0
   for (const u of units) {
     const key = String(u.id ?? '')
     const i = indexById.get(key)
@@ -155,15 +157,19 @@ export function projectStepsToUnits(msg: any, v: any, opts?: StepProjectionOptio
       const prev = existing[i]
       const prevHasResult = prev && (prev.result !== undefined && prev.result !== null && prev.result !== '')
       const nextHasResult = u.result !== undefined && u.result !== null && u.result !== ''
-      if (!prevHasResult || nextHasResult) existing[i] = u
+      if ((!prevHasResult || nextHasResult) && !projectionUnitEquals(prev, u)) {
+        existing[i] = u
+        changedUnits++
+      }
     } else {
       indexById.set(key, existing.length)
       existing.push(u)
+      changedUnits++
     }
   }
   // 时间线实际变更版本：home 的 v-memo 用它跳过未变化的历史消息，
   // 避免输入框每敲一个字都重新 diff 整条消息的 50 个工具卡片。
-  msg.executionUnitsVersion = (Number(msg.executionUnitsVersion) || 0) + 1
+  if (changedUnits > 0) msg.executionUnitsVersion = (Number(msg.executionUnitsVersion) || 0) + 1
 
   // 压缩卡片不算工具调用：输入区「最近工具」快照不采纳
   const lastTool = [...units].reverse().find((u: any) => u.stepType === 'tool' && u.description !== 'context-compact') || null
@@ -255,13 +261,15 @@ export function projectTodos(ownerChat: any, v: any): void {
   const prev: any[] = Array.isArray(ownerChat.agentTodos) ? ownerChat.agentTodos : []
   const existingMap = new Map(prev.map((t: any) => [String(t.id), t]))
   const prevByText = new Map(prev.map((t: any) => [String(t.title || '').trim(), t]))
-  ownerChat.agentTodos = coerceTodoList(v.todos, prev).map((t: any) => {
+  const next = coerceTodoList(v.todos, prev).map((t: any) => {
     const existing: any = existingMap.get(String(t.id)) || prevByText.get(String(t.title || '').trim())
     if (existing && (existing.status === 'done' || existing.status === 'cancelled')) {
       return { ...t, status: existing.status }
     }
     return t
   })
+  // 事件反复携带同一份待办时不要每帧替换数组，否则右侧计划/清单标签会持续重绘。
+  if (JSON.stringify(next) !== JSON.stringify(prev)) ownerChat.agentTodos = next
 }
 
 /**
@@ -272,18 +280,23 @@ export function projectTodos(ownerChat: any, v: any): void {
  */
 export function projectPlanMode(ownerChat: any, v: any): void {
   if (!ownerChat) return
-  ownerChat.agentPlanMode = !!v?.planMode
+  const next = !!v?.planMode
+  if (ownerChat.agentPlanMode !== next) ownerChat.agentPlanMode = next
 }
 
 export function projectGoal(ownerChat: any, v: any): void {
   if (!ownerChat) return
-  ownerChat.agentGoal = v?.goal ?? null
+  const next = v?.goal ?? null
+  if (JSON.stringify(ownerChat.agentGoal ?? null) !== JSON.stringify(next)) ownerChat.agentGoal = next
 }
 
 export function projectPlan(ownerChat: any, v: any): void {
   if (!ownerChat) return
-  if (typeof v.plan === 'string') ownerChat.agentPlan = v.plan
-  else if (v.plan === null) ownerChat.agentPlan = null
+  if (typeof v.plan === 'string') {
+    if (ownerChat.agentPlan !== v.plan) ownerChat.agentPlan = v.plan
+  } else if (v.plan === null && ownerChat.agentPlan !== null) {
+    ownerChat.agentPlan = null
+  }
 }
 
 /**
@@ -296,11 +309,12 @@ export function projectPlanReview(ownerChat: any, v: any): void {
   if (!ownerChat) return
   const review = v?.pendingPlanReview
   if (review) {
-    ownerChat.pendingPlanReview = {
+    const next = {
       reviewId: String(review.reviewId || ''),
       plan: String(review.plan || ''),
       sessionId: String(v?.id || ''),
     }
+    if (JSON.stringify(ownerChat.pendingPlanReview) !== JSON.stringify(next)) ownerChat.pendingPlanReview = next
     return
   }
   if (ownerChat.pendingPlanReview && ownerChat.pendingPlanReview.sessionId === String(v?.id || '')) {

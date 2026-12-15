@@ -175,6 +175,35 @@
                 :title="zh ? '单次 MCP 工具调用的等待上限；网页加载、大文件读写等慢服务可调大，留空使用默认 60 秒' : 'Max wait per MCP tool call; raise it for slow services (page loads, large files). Empty = default 60 s'"
               />
             </div>
+            <!-- Agent 控制内置服务：MCP 智能体并发上限（不是普通 MCP 连接数） -->
+            <template v-if="selected.id === 'builtin-agent'">
+              <div class="form-group">
+                <label>{{ zh ? '同时运行上限' : 'Concurrent agents' }}</label>
+                <input
+                  v-model.number="agentMaxAgents"
+                  type="number"
+                  min="1"
+                  max="64"
+                  :title="zh ? '同时处于 queued/running 的 MCP 智能体数量，1–64；默认 8' : 'Max queued/running MCP agents, 1–64; default 8'"
+                  @change="applyAgentLimits"
+                />
+              </div>
+              <div class="form-group">
+                <label>{{ zh ? '最大嵌套深度' : 'Max depth' }}</label>
+                <input
+                  v-model.number="agentMaxDepth"
+                  type="number"
+                  min="1"
+                  max="16"
+                  :title="zh ? 'MCP 子智能体树的最大深度，1–16；默认 3' : 'Max MCP subagent tree depth, 1–16; default 3'"
+                  @change="applyAgentLimits"
+                />
+              </div>
+              <div class="mcp-tools-hint mcp-pad-hint" style="margin-bottom:8px">
+                <i class="fa fa-info-circle"></i>
+                {{ zh ? '立即生效；当前运行中的数量超过新上限时，已有任务不会被终止，但新的 agent_start 会被拒绝。' : 'Takes effect immediately. Lowering the limit does not stop running agents, but rejects new agent_start calls until below the limit.' }}
+              </div>
+            </template>
             <template v-if="selected.transport === 'stdio'">
               <div class="form-group">
                 <label>{{ zh ? '命令 command' : 'Command' }}</label>
@@ -272,6 +301,27 @@ import { useTallLayout } from '@/composables/useTallLayout'
 import { useMobileBackScreen } from '@/composables/useBackLayer'
 
 const store = usestore()
+
+// AI-KM「Agent 控制」内置服务的运行时并发上限（独立于普通 MCP 连接）
+const AGENT_MCP_LIMITS_KEY = 'aikm.agentMcpLimits'
+const agentMaxAgents = ref(8)
+const agentMaxDepth = ref(3)
+
+async function applyAgentLimits() {
+  const maxAgents = Math.max(1, Math.min(64, Math.floor(Number(agentMaxAgents.value) || 8)))
+  const maxDepth = Math.max(1, Math.min(16, Math.floor(Number(agentMaxDepth.value) || 3)))
+  agentMaxAgents.value = maxAgents
+  agentMaxDepth.value = maxDepth
+  try {
+    // 以用户刚输入的值展示，不用主进程回包覆盖：旧主进程 / HMR 只更新了
+    // 渲染层时回包仍是默认 8，会把输入框当场改回 8。
+    await mcpManager.setAgentLimits({ maxAgents, maxDepth })
+    localStorage.setItem(AGENT_MCP_LIMITS_KEY, JSON.stringify({ maxAgents, maxDepth }))
+    ElMessage.success(store.locales === 'zh' ? 'Agent 并发上限已更新' : 'Agent limits updated')
+  } catch (e: any) {
+    ElMessage.error((store.locales === 'zh' ? '更新失败：' : 'Update failed: ') + (e?.message || e))
+  }
+}
 const zh = computed(() => store.locales === 'zh')
 
 // 细长窗口（高宽比 > 16:9，如手机竖屏）：服务列表与配置不再并排，而是各占满整屏互相切换
@@ -666,6 +716,29 @@ onMounted(async () => {
     selectedId.value = servers.value[0].id
   }
   if (aikmIpcAvailable()) {
+    // 本机保存值是用户最后一次选择，必须优先；主进程的运行时值在重启后
+    // 会回到环境变量/默认 8，不能再拿它覆盖本机保存值，否则设置一重开就变回 8。
+    let restoredLocal = false
+    try {
+      const raw = JSON.parse(localStorage.getItem(AGENT_MCP_LIMITS_KEY) || 'null')
+      if (raw && Number(raw.maxAgents) > 0) {
+        agentMaxAgents.value = Math.max(1, Math.min(64, Number(raw.maxAgents) || 8))
+        agentMaxDepth.value = Math.max(1, Math.min(16, Number(raw.maxDepth) || 3))
+        restoredLocal = true
+        // 把本机保存值重新下发给主进程（重启后的主进程默认仍是 8）。
+        await mcpManager.setAgentLimits({
+          maxAgents: agentMaxAgents.value,
+          maxDepth: agentMaxDepth.value,
+        }).catch(() => { /* 旧主进程未注册通道时忽略 */ })
+      }
+    } catch { /* 忽略损坏的本地值 */ }
+    if (!restoredLocal) {
+      try {
+        const limits = await mcpManager.getAgentLimits()
+        agentMaxAgents.value = limits.maxAgents
+        agentMaxDepth.value = limits.maxDepth
+      } catch { /* 主进程未注册新通道时保留本地值 */ }
+    }
     unsubMcpStatus = getPlatform().events.on('mcp-status-changed', onStatusChanged)
     refreshAllStatus()
     // 内置服务对外暴露信息（说明区展示外部接入 URL / 配置示例）

@@ -22,6 +22,8 @@ export interface AgentMcpPresetSnapshot {
   provider: string
   model: string
   baseUrl?: string
+  sourceId?: number
+  reasoningEffort?: string
   builtin?: boolean
 }
 
@@ -54,6 +56,14 @@ function buildSnapshots(): AgentMcpPresetSnapshot[] {
     })
     const provider = String(p.llmType || store.AIconfig?.llm?.type || '')
     const sourceConfig: any = provider ? (store.AIconfig?.llm as any)?.[provider] : null
+    const sourceId = provider === 'custom' ? Number(sourceConfig?.id) : undefined
+    // 预设 JSON 里没有独立的思考强度字段时跟随全局设置；旧快照里残留的 none
+    // 不能盖住用户后来在“模型”页调高的强度。
+    const reasoningEffort = String(
+      (p.reasoningEffort && p.reasoningEffort !== 'none' ? p.reasoningEffort : '')
+      || store.AIconfig?.llm?.think
+      || 'none',
+    )
     out.push({
       id: String(p.id),
       name: String(p.name || p.id),
@@ -65,6 +75,12 @@ function buildSnapshots(): AgentMcpPresetSnapshot[] {
       provider,
       model: String(p.model || sourceConfig?.model || ''),
       baseUrl: String(sourceConfig?.base_url || sourceConfig?.api_url || sourceConfig?.model_url || '') || undefined,
+      sourceId: Number.isFinite(sourceId) && Number(sourceId) > 0 ? Number(sourceId) : undefined,
+      reasoningEffort: ['none', 'low', 'high', 'max'].includes(
+        reasoningEffort === 'medium' ? 'high' : (reasoningEffort === 'xhigh' ? 'max' : reasoningEffort),
+      )
+        ? (reasoningEffort === 'medium' ? 'high' : (reasoningEffort === 'xhigh' ? 'max' : reasoningEffort))
+        : 'none',
       builtin: isBuiltinAgentPreset(p),
     })
   }
@@ -115,7 +131,13 @@ export function useAgentPresetMcpSync(options?: { allowEmpty?: boolean }): void 
     timer = setTimeout(() => { timer = null; void syncAgentMcpPresets({ allowEmpty: options?.allowEmpty === true }) }, 400)
   }
   watch(
-    () => [usestore().agentPresets, usestore().pythonSandbox, usestore().TrustedPython, usestore().generalAgentMaxSteps],
+    () => [
+      usestore().agentPresets,
+      usestore().pythonSandbox,
+      usestore().TrustedPython,
+      usestore().generalAgentMaxSteps,
+      usestore().AIconfig?.llm?.think,
+    ],
     schedule,
     { deep: true },
   )

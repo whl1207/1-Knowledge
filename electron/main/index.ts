@@ -174,6 +174,14 @@ process.env.DIST_ELECTRON = distElectron
 process.env.DIST = distDir
 process.env.VITE_PUBLIC = publicDir
 
+// V8 堆上限（可选）：默认保持 Electron 原生上限；确实要跑超大会话时，
+// 用 AIKM_MAX_OLD_SPACE_MB 显式抬高（例如 8192），必须在 app ready 前设置。
+const configuredHeapMb = Number(process.env.AIKM_MAX_OLD_SPACE_MB)
+if (Number.isFinite(configuredHeapMb) && configuredHeapMb >= 1024) {
+  const heapMb = Math.min(32768, Math.floor(configuredHeapMb))
+  app.commandLine.appendSwitch('js-flags', `--max-old-space-size=${heapMb}`)
+}
+
 // Disable GPU Acceleration for Windows 7
 if (release().startsWith('6.1')) app.disableHardwareAcceleration()
 

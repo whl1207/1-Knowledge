@@ -28,7 +28,7 @@ import { generateSdkDocs } from './code-sdk'
 import * as usageLog from './usage-log'
 import * as chatStore from './chat-store'
 import { startAgentPresetWatch, stopAgentPresetWatch } from './agent-preset-watch'
-import { syncAgentMcpPresets } from './agent-mcp-service'
+import { syncAgentMcpPresets, getAgentMcpLimits, setAgentMcpLimits, setAgentMcpFocus, getAgentMcpSnapshot, getAgentMcpStatusTable } from './agent-mcp-service'
 import { recordTiming } from './timing-log'
 import * as schedule from './schedule-service'
 import { closeCachedKbVectorStore, isVectorStoreAvailable, kbdbPathFor, openCachedKbVectorStore, vectorStoreAvailability } from './kb-vector-store'
@@ -139,6 +139,17 @@ export function registerNamespacedIpc(): void {
   })
   /** 渲染层把「允许 MCP」的预设快照同步给主进程（agent_run 用 preset_id 选择） */
   registerIpc('agentPresets:sync', async (payload) => syncAgentMcpPresets(payload))
+registerIpc('agentMcp:limits:get', () => getAgentMcpLimits())
+registerIpc('agentMcp:limits:set', (payload) => setAgentMcpLimits(payload || {}))
+registerIpc('agentMcp:focus', (payload) => {
+  setAgentMcpFocus(String(payload?.agentId || payload || '') || null)
+  return { ok: true }
+})
+registerIpc('agentMcp:snapshot', (payload) => getAgentMcpSnapshot(
+  String(payload?.key || payload?.agentId || ''),
+  Number(payload?.after_revision ?? payload?.afterRevision) || 0,
+))
+registerIpc('agentMcp:status', () => getAgentMcpStatusTable())
 
   // ---------------- sessionLog:*（会话事件日志，单一事实源） ----------------
   registerIpc('sessionLog:list', () => {

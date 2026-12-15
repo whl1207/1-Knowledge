@@ -14,8 +14,9 @@ import { app, BrowserWindow } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { promises as fsp } from 'node:fs'
 import { join } from 'node:path'
-import { createAgent, awaitAgentTurn, disposeAgent, getAgent, generateTextOnce, subscribeAgentEvents, resolveAnswer, setAgentGoal } from './agent-loop'
+import { createAgent, awaitAgentTurn, disposeAgent, getAgent, generateTextOnce, subscribeAgentEvents, resolveAnswer, setAgentGoal, setAgentBroadcastFilter } from './agent-loop'
 import * as chatStore from './chat-store'
+import { browserAgentService } from './browser-agent'
 import type { AgentOptions } from '@/types/agent'
 
 interface ServerSdkBundle {
@@ -55,6 +56,10 @@ export interface AgentMcpPresetSnapshot {
   provider: string
   model: string
   baseUrl?: string
+  /** 自定义来源的稳定 id（provider='custom' 时用于用量账本归到 custom:<id>） */
+  sourceId?: number
+  /** 预设的思考强度（none/low/medium/high/max）；MCP 调用方也可显式覆盖 */
+  reasoningEffort?: string
   builtin?: boolean
 }
 
@@ -89,6 +94,10 @@ function sanitizePresets(input: unknown): AgentMcpPresetSnapshot[] {
       provider: String(p.provider || ''),
       model: String(p.model || ''),
       baseUrl: p.baseUrl ? String(p.baseUrl).slice(0, 2000) : undefined,
+      sourceId: Number(p.sourceId) > 0 ? Number(p.sourceId) : undefined,
+      reasoningEffort: ['none', 'low', 'medium', 'high', 'max', 'xhigh'].includes(String(p.reasoningEffort))
+        ? String(p.reasoningEffort)
+        : undefined,
       builtin: p.builtin === true,
     }))
 }
@@ -173,6 +182,12 @@ interface McpAgentRun {
   /** 主进程侧的事件投影：MCP 会话结束/刷新后仍保留工具步骤与 token 统计。 */
   units: any[]
   unitById: Map<string, any>
+  /** unit 级修订号；快照按 after_rev 只返回变化步骤 */
+  unitRevision: number
+  revision: number
+  plan: string | null
+  todos: any[]
+  goal: any
   /** 供 DSH 监管的增量事件（不含逐 token chunk）。 */
   events: any[]
   eventSeq: number
@@ -184,11 +199,66 @@ interface McpAgentRun {
   completionTotal: number
   promptTotal: number
   timeoutMs: number
+  agentReleased?: boolean
   unsubscribe?: () => void
 }
 
-const MAX_MCP_AGENTS = 8
-const MAX_MCP_DEPTH = 3
+function envInt(name: string, fallback: number, min: number, max: number): number {
+  const n = Number(process.env[name])
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback
+}
+
+/** MCP 同时运行的 Agent 数；可用 AIKM_MCP_MAX_AGENTS 覆盖，设置页也可运行时修改。 */
+let maxMcpAgents = envInt('AIKM_MCP_MAX_AGENTS', 8, 1, 64)
+/** MCP 子智能体树深度；可用 AIKM_MCP_MAX_DEPTH 覆盖。 */
+let maxMcpDepth = envInt('AIKM_MCP_MAX_DEPTH', 3, 1, 16)
+const MCP_AGENT_IDLE_MS = envInt('AIKM_MCP_AGENT_IDLE_MS', 2 * 60 * 1000, 60_000, 24 * 60 * 60 * 1000)
+const MCP_AUTO_ARCHIVE_MS = envInt('AIKM_MCP_AUTO_ARCHIVE_MS', 2 * 60 * 1000, 0, 7 * 24 * 60 * 60 * 1000)
+const MCP_MAX_TOTAL_MEMORY_MB = envInt('AIKM_MCP_MAX_TOTAL_MEMORY_MB', 6144, 1024, 32768)
+let cleanupTimer: ReturnType<typeof setInterval> | null = null
+let focusedAgentId: string | null = null
+
+/** 当前打开的 MCP 会话才需要把流式事件送进渲染层；后台 24 个会话只写主进程日志。 */
+export function setAgentMcpFocus(agentId: string | null | undefined): void {
+  focusedAgentId = agentId ? String(agentId) : null
+}
+
+function totalAppMemoryMB(): number {
+  try {
+    const metrics = app.getAppMetrics()
+    // workingSetSize 单位是 KB
+    return Math.round(metrics.reduce((sum, m) => sum + (Number(m.memory?.workingSetSize) || 0), 0) / 1024)
+  } catch {
+    return 0
+  }
+}
+let limitsLoaded = false
+
+async function loadAgentMcpLimits(): Promise<void> {
+  if (limitsLoaded) return
+  limitsLoaded = true
+  try {
+    const parsed = JSON.parse(await fsp.readFile(join(app.getPath('userData'), 'mcp-agent-limits.json'), 'utf8'))
+    const a = Number(parsed?.maxAgents)
+    const d = Number(parsed?.maxDepth)
+    if (Number.isFinite(a)) maxMcpAgents = Math.max(1, Math.min(64, Math.floor(a)))
+    if (Number.isFinite(d)) maxMcpDepth = Math.max(1, Math.min(16, Math.floor(d)))
+  } catch { /* 首次运行 / 文件不存在 */ }
+}
+
+export function getAgentMcpLimits(): { maxAgents: number; maxDepth: number } {
+  return { maxAgents: maxMcpAgents, maxDepth: maxMcpDepth }
+}
+
+export function setAgentMcpLimits(input: { maxAgents?: unknown; maxDepth?: unknown }): { maxAgents: number; maxDepth: number } {
+  const a = Number(input?.maxAgents)
+  const d = Number(input?.maxDepth)
+  if (Number.isFinite(a)) maxMcpAgents = Math.max(1, Math.min(64, Math.floor(a)))
+  if (Number.isFinite(d)) maxMcpDepth = Math.max(1, Math.min(16, Math.floor(d)))
+  void fsp.writeFile(join(app.getPath('userData'), 'mcp-agent-limits.json'), JSON.stringify(getAgentMcpLimits(), null, 2), 'utf8')
+    .catch((e) => console.warn('[agent-mcp] 写入并发上限失败:', e?.message || e))
+  return getAgentMcpLimits()
+}
 /** 长程 MCP 任务允许跑一天；旧实现硬编码 1 小时会在长任务上误杀。 */
 const MAX_RUN_TIMEOUT_MS = 24 * 60 * 60 * 1000
 
@@ -217,10 +287,18 @@ function trackAgentRun(run: McpAgentRun): void {
     const key = String(unit.id || '')
     const index = run.unitById.get(key)
     if (index !== undefined) {
-      run.units[index] = { ...run.units[index], ...unit }
+      const prev = run.units[index]
+      const next = { ...prev, ...unit }
+      if (JSON.stringify(prev) !== JSON.stringify(next)) {
+        run.unitRevision++
+        run.revision++
+        run.units[index] = { ...next, _rev: run.unitRevision }
+      }
     } else {
+      run.unitRevision++
+      run.revision++
       run.unitById.set(key, run.units.length)
-      run.units.push(unit)
+      run.units.push({ ...unit, _rev: run.unitRevision })
     }
   }
   run.unsubscribe = subscribeAgentEvents((ev: any) => {
@@ -242,7 +320,7 @@ function trackAgentRun(run: McpAgentRun): void {
         status: 'running',
         stepType: 'reasoning',
         description: 'reasoning',
-        result: String(p.text),
+        result: String(p.text).slice(0, 8000),
         startTime: Date.now(),
       })
     }
@@ -334,9 +412,21 @@ function trackAgentRun(run: McpAgentRun): void {
     if (ev.type === 'agent/turn-end') {
       pushRunEvent(run, 'turn_end', { reason: p.reason || p.status })
     }
-    if (ev.type === 'agent/plan') pushRunEvent(run, 'plan', { plan: p.plan || null })
-    if (ev.type === 'agent/goal') pushRunEvent(run, 'goal', { goal: summarizeValue(p.goal || null, 2000) })
-    if (ev.type === 'agent/todos') pushRunEvent(run, 'todos', { todos: summarizeValue(p.todos, 3000) })
+    if (ev.type === 'agent/plan') {
+      const nextPlan = p.plan || null
+      if (run.plan !== nextPlan) { run.plan = nextPlan; run.revision++ }
+      pushRunEvent(run, 'plan', { plan: nextPlan })
+    }
+    if (ev.type === 'agent/goal') {
+      run.goal = p.goal || null
+      run.revision++
+      pushRunEvent(run, 'goal', { goal: summarizeValue(p.goal || null, 2000) })
+    }
+    if (ev.type === 'agent/todos') {
+      run.todos = Array.isArray(p.todos) ? p.todos : []
+      run.revision++
+      pushRunEvent(run, 'todos', { todos: summarizeValue(p.todos, 3000) })
+    }
     if (ev.type === 'agent/question') pushRunEvent(run, 'question', { question: summarizeValue(p, 2000) })
     if (ev.type === 'agent/error') pushRunEvent(run, 'error', { error: String(p.error || p.message || '').slice(0, 2000) })
     if (ev.type === 'agent/notice') pushRunEvent(run, 'notice', { message: String(p.message || '').slice(0, 1000) })
@@ -445,18 +535,41 @@ function providerConfig(args: any, preset?: AgentMcpPresetSnapshot | null): { pr
   if (!config.base_url && preset?.baseUrl) config.base_url = preset.baseUrl
   if (args?.base_url) config.base_url = String(args.base_url)
   if (args?.api_key) config.apiKey = String(args.api_key)
+  // 自定义来源账本按 id 聚合；MCP 的 config 是手工拼的，必须把 id 带上，
+  // 否则会记成笼统的 custom，设置 → 模型 → 自定义来源里就看不到。
+  const sourceId = Number(
+    args?.custom_source_id
+    ?? args?.source_id
+    ?? preset?.sourceId
+    ?? (args?.config && typeof args.config === 'object' ? args.config.id : NaN),
+  )
+  if (Number.isFinite(sourceId) && sourceId > 0 && !config.id) config.id = sourceId
   if (!model) throw new Error('missing model: pass model or set AIKM_MCP_MODEL')
+  const rawReasoning = args?.reasoning_effort ?? args?.reasoningEffort ?? args?.think ?? preset?.reasoningEffort
+  let reasoning = rawReasoning === true
+    ? 'high'
+    : ['none', 'low', 'medium', 'high', 'max', 'xhigh'].includes(String(rawReasoning || ''))
+      ? String(rawReasoning)
+      : 'none'
+  // 对外统一为四档 none/low/high/max；medium、xhigh 作为历史兼容别名。
+  if (reasoning === 'medium') reasoning = 'high'
+  if (reasoning === 'xhigh') reasoning = 'max'
   return {
     provider,
     model,
     config,
-    llmConfig: { model, temperature: Number(args?.temperature ?? 0.2) },
+    llmConfig: {
+      model,
+      temperature: Number(args?.temperature ?? 0.2),
+      ...(reasoning !== 'none' ? { think: reasoning } : {}),
+    },
   }
 }
 
 async function startRun(args: any): Promise<any> {
   const task = String(args?.task || '').trim()
   if (!task) throw new Error('task is required')
+  await loadAgentMcpLimits()
   await loadAgentMcpSnapshot()
   const requestedSandbox = String(args?.sandbox_mode || '')
   const sandboxMode: 'safe' | 'workspace' | 'trusted' =
@@ -485,11 +598,15 @@ async function startRun(args: any): Promise<any> {
   const parentRunId = String(args?.parent_run_id || args?.parentRunId || '').trim()
   const parent = parentRunId ? runs.get(parentRunId) : undefined
   if (parentRunId && !parent) throw new Error(`parent run not found: ${parentRunId}`)
-  const maxDepth = Math.max(0, Math.min(MAX_MCP_DEPTH, Number(args?.max_depth ?? MAX_MCP_DEPTH) || 0))
+  const maxDepth = Math.max(0, Math.min(maxMcpDepth, Number(args?.max_depth ?? maxMcpDepth) || 0))
   const depth = parent ? parent.depth + 1 : 1
   if (depth > maxDepth) throw new Error(`max agent depth exceeded: ${depth} > ${maxDepth}`)
   const runningCount = Array.from(runs.values()).filter((r) => r.status === 'queued' || r.status === 'running').length
-  if (runningCount >= MAX_MCP_AGENTS) throw new Error(`agent capacity exceeded: ${runningCount}/${MAX_MCP_AGENTS}`)
+  if (runningCount >= maxMcpAgents) throw new Error(`agent capacity exceeded: ${runningCount}/${maxMcpAgents}`)
+  const memoryMb = totalAppMemoryMB()
+  if (memoryMb > MCP_MAX_TOTAL_MEMORY_MB) {
+    throw new Error(`memory pressure: AI-KM is using ${memoryMb} MB (limit ${MCP_MAX_TOTAL_MEMORY_MB} MB); finish or archive MCP runs before starting another`)
+  }
   const requestedName = String(args?.name || '').trim().toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 32)
   let runName = requestedName || `agent-${runs.size + 1}`
   if (Array.from(runs.values()).some((r) => r.name === runName)) runName = `${runName}-${runs.size + 1}`
@@ -509,6 +626,11 @@ async function startRun(args: any): Promise<any> {
     promise: Promise.resolve(),
     units: [],
     unitById: new Map(),
+    unitRevision: 0,
+    revision: 0,
+    plan: null,
+    todos: [],
+    goal: null,
     events: [],
     eventSeq: 0,
     turn: 0,
@@ -550,6 +672,7 @@ async function startRun(args: any): Promise<any> {
     cwd: workspacePath || process.cwd(),
     maxSteps: effectiveMaxSteps,
     sandboxMode,
+    allowThinking: String(providerInfo.llmConfig?.think || 'none') !== 'none',
     label: `MCP · ${preset?.name || titleOf(task)}`,
     timeZone: String(args?.time_zone || ''),
   } as AgentOptions
@@ -686,6 +809,7 @@ async function startRun(args: any): Promise<any> {
       }
       run.unsubscribe?.()
       run.unsubscribe = undefined
+      try { browserAgentService.closeOwnerTabs(run.agentId) } catch { /* 忽略 */ }
       // 保留 agent 以便 agent_send 在完成后继续同一会话；长时间不用的由 pruneAgentMcpRuns 回收。
       // 与普通聊天一致：完成后再异步润色标题，不阻塞 MCP 的最终结果返回。
       if (run.status === 'completed' && run.output) {
@@ -735,6 +859,52 @@ function publicRun(run: McpAgentRun): any {
     output: run.output,
     error: run.error || null,
   }
+}
+
+/** 当前打开会话的 Host 侧投影快照：Renderer 不再重放逐 token 事件。 */
+export function getAgentMcpSnapshot(key: string, afterRevision = 0): any {
+  const text = String(key || '')
+  let run: McpAgentRun | undefined
+  for (const item of runs.values()) {
+    if (item.id === text || item.agentId === text || item.chatId === text) { run = item; break }
+  }
+  if (!run) return null
+  const after = Math.max(0, Number(afterRevision) || 0)
+  const units = run.units.map((u) => ({
+    ...u,
+    result: summarizeValue(u.result, 8000),
+    error: u.error ? String(u.error).slice(0, 8000) : u.error,
+  }))
+  return {
+    ...publicRun(run),
+    revision: run.unitRevision,
+    full: after <= 0,
+    units: after > 0 ? units.filter((u) => Number(u._rev) > after) : units,
+    plan: run.plan,
+    todos: run.todos,
+    goal: run.goal,
+    lastUsage: run.lastUsage || null,
+    lastGenMs: run.lastGenMs || 0,
+    lastTtftMs: run.lastTtftMs || 0,
+    promptTotal: run.promptTotal,
+    completionTotal: run.completionTotal,
+    startedAt: run.startedAt,
+    endedAt: run.endedAt || null,
+  }
+}
+
+/** 轻量会话状态表：侧边栏/状态栏不需要读取聊天正文。 */
+export function getAgentMcpStatusTable(): Record<string, { status: string; updatedAt: number; run_id: string; name: string }> {
+  const table: Record<string, { status: string; updatedAt: number; run_id: string; name: string }> = {}
+  for (const run of runs.values()) {
+    table[run.chatId] = {
+      status: run.status,
+      updatedAt: run.endedAt || Date.now(),
+      run_id: run.id,
+      name: run.name,
+    }
+  }
+  return table
 }
 
 async function waitForRun(run: McpAgentRun, timeoutMs: number, afterSeq = run.eventSeq): Promise<{ timedOut: boolean; event: any }> {
@@ -806,6 +976,7 @@ async function continueRun(run: McpAgentRun, message: string): Promise<void> {
       }
       run.unsubscribe?.()
       run.unsubscribe = undefined
+      try { browserAgentService.closeOwnerTabs(run.agentId) } catch { /* 忽略 */ }
     }
   })()
 }
@@ -844,6 +1015,17 @@ export function listAgentMcpToolNames(): string[] {
 /** 共享给 /mcp/builtin-agent 的 Server（可同时连接多个 HTTP transport） */
 async function ensureServer(): Promise<any> {
   const sdk = await getSdk()
+  await loadAgentMcpLimits()
+  startMcpCleanupMonitor()
+  // 只让当前打开的 MCP run 进入 Renderer；后台 run 的 token/步骤仍完整写 session。
+  setAgentBroadcastFilter((ev) => {
+    let isMcpRun = false
+    for (const run of runs.values()) {
+      if (run.agentId === ev.agentId) { isMcpRun = true; break }
+    }
+    if (!isMcpRun) return true
+    return !!focusedAgentId && ev.agentId === focusedAgentId
+  })
   if (server) return server
   {
     server = new sdk.Server(
@@ -888,6 +1070,7 @@ async function ensureServer(): Promise<any> {
               allow_write: { type: 'boolean' },
               sandbox_mode: { type: 'string', enum: ['safe', 'workspace', 'trusted'] },
               max_steps: { type: 'number', description: 'Per-turn step cap; inherits the selected preset by default; 0 = up to 1000' },
+              reasoning_effort: { type: 'string', enum: ['none', 'low', 'high', 'max'], description: 'Thinking effort (4 levels); max maps to xhigh on compatible local gateways' },
               timeout_ms: { type: 'number', description: 'Run timeout; default 10 minutes, max 24 hours' },
             },
             required: ['task'],
@@ -987,6 +1170,7 @@ async function ensureServer(): Promise<any> {
               allow_write: { type: 'boolean', description: 'Enable write/shell tools; default false' },
               sandbox_mode: { type: 'string', enum: ['safe', 'workspace', 'trusted'], description: 'Sandbox level; trusted is required for shell. Defaults to the AI-KM security setting.' },
               max_steps: { type: 'number', description: 'Per-turn step cap; inherits the selected preset by default; 0 = up to 1000' },
+              reasoning_effort: { type: 'string', enum: ['none', 'low', 'high', 'max'], description: 'Thinking effort (4 levels); max maps to xhigh on compatible local gateways' },
               timeout_ms: { type: 'number', description: 'Run timeout; default 10 minutes, max 24 hours' },
               wait: { type: 'boolean', description: 'Default true: wait for final answer' },
             },
@@ -1093,7 +1277,7 @@ async function ensureServer(): Promise<any> {
         if (name === 'agent_list') {
           const list = Array.from(runs.values()).map(publicRun)
           const running = list.filter((r) => r.status === 'running' || r.status === 'queued').length
-          return textResult({ running, limit: MAX_MCP_AGENTS, agents: list })
+    return textResult({ running, limit: maxMcpAgents, agents: list })
         }
         if (name === 'agent_interrupt') {
           const run = findRun(args?.target || args?.run_id)
@@ -1166,6 +1350,36 @@ export const agentMcpService = {
   createLocalServerPair: createAgentMcpLocalServerPair,
   connectTransport: connectAgentMcpTransport,
   listToolNames: listAgentMcpToolNames,
+}
+
+/** MCP 多开时及时回收：释放空闲 agent/浏览器标签，并归档已完成会话。 */
+function startMcpCleanupMonitor(): void {
+  if (cleanupTimer) return
+  cleanupTimer = setInterval(() => { void cleanupFinishedRuns() }, 60_000)
+  if (typeof (cleanupTimer as any)?.unref === 'function') (cleanupTimer as any).unref()
+}
+
+async function cleanupFinishedRuns(): Promise<void> {
+  const now = Date.now()
+  let changedChats = false
+  for (const run of runs.values()) {
+    if (!run.endedAt) continue
+    const age = now - run.endedAt
+    if (!run.agentReleased && age >= MCP_AGENT_IDLE_MS) {
+      run.agentReleased = true
+      try { browserAgentService.closeOwnerTabs(run.agentId) } catch { /* 忽略 */ }
+      try { await disposeAgent(run.agentId) } catch { /* 忽略 */ }
+    }
+    if (MCP_AUTO_ARCHIVE_MS > 0 && age >= MCP_AUTO_ARCHIVE_MS) {
+      try {
+        // 只改索引摘要：不再为了归档把整份大会话读进主进程。
+        if (await chatStore.patchChatIndex(run.chatId, { archived: true, isGenerating: false, online: false })) {
+          changedChats = true
+        }
+      } catch { /* 忽略 */ }
+    }
+  }
+  if (changedChats) broadcastChatsChanged()
 }
 
 /** 清理已结束很久的 run 元数据（不销毁 agent；agent 由自身生命周期回收）。 */

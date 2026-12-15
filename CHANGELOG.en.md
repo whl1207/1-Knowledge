@@ -7,6 +7,36 @@
 
 ---
 
+## 2026-12-14
+
+### Improved
+
+- **MCP background event filtering**: the main process forwards events only for the focused MCP chat; background runs write only to `session.jsonl`, so 24 parallel sessions no longer stream tokens and tool events into the Renderer.
+- **Host-side MCP projection**: added `agentMcp:snapshot`; the focused chat polls status, steps, tool results and token statistics about every 500ms instead of replaying raw events in the Renderer.
+- **MCP run recycling**: finished runs release their agent and auto-archive after 2 minutes; auto-archive patches only the index summary instead of loading a large chat for the `archived` field.
+- **Browser tab recycling**: kept the global 24-tab and per-agent 6-tab limits; a finished MCP run closes its own tabs, and the oldest AI tabs are evicted first.
+- **MCP memory guard**: added `AIKM_MCP_MAX_TOTAL_MEMORY_MB`; new runs are rejected when total app memory exceeds the threshold to prevent crash-by-exhaustion.
+- **V8 heap limit**: added `AIKM_MAX_OLD_SPACE_MB` to raise the V8 heap limit explicitly at startup.
+- **Incremental projection protocol**: MCP snapshots accept `after_revision` and send only changed units; added a lightweight `agentMcp:status` table; unchanged steps keep their object references to avoid full re-renders.
+- **Four reasoning levels**: UI and MCP now use off/low/high/max; OpenAI official keeps low/high, DeepSeek keeps max, Qwen maps max to `xhigh`, and disabled thinking omits incompatible enum values.
+- **Reasoning in normal agents**: normal chats now honor their chat/global reasoning effort instead of forcing thinking off in the Agent loop.
+- **MCP reasoning sync**: changing the global reasoning effort re-syncs MCP presets; stale `none` snapshots no longer override a later higher setting.
+- **Global AI tab recycling**: MCP-owned tabs are included in the global AI tab cap, preventing 24 sessions from each leaving a browser process.
+
+### Fixed
+
+- **MCP still shown as running after restart**: stale MCP `isGenerating` flags are reset on the first load after startup, and hydrated assistant placeholders are marked as interrupted.
+- **Normal chat locked after restart**: normal chats without an `activeRequestId` also reset their generation state at startup.
+- **Normal chat flicker when MCP is added**: new chats are inserted in place; MCP start/finish broadcasts merge only index summaries instead of reloading normal chats.
+- **MCP usage missing from custom source**: MCP preset sync now carries the custom `sourceId`, so usage is booked under `custom:<id>` rather than only appearing in totals.
+- **MCP bridge IPC envelope**: `mcpManager` now unwraps `{ ok, data }`, fixing MCP snapshot steps, concurrency settings, and focus synchronization.
+- **Messages lost from windowed chats**: `__windowed` chats no longer overwrite full archives with a tail window, so assistant steps and final answers are not deleted by diff.
+- **No steps on second send**: the original chat is resumed by `chatId` and message anchor; switching chats no longer cancels background work, and stale `isGenerating` is reset correctly.
+- **Plan flicker and cross-session leakage**: plan/todo updates only when content changes, and all projections bind their owning `chatRef` instead of writing to the current chat.
+- **Unified thinking display**: reasoning uses the normal step “Think” style and the legacy `think-block` icon is removed; MCP shows a loading placeholder instead of an empty message header.
+
+---
+
 ## 2026-12-13
 
 ### Improved
@@ -15,6 +45,11 @@
 - **MCP step limit**: MCP runs now inherit the agent preset's loop limit (0 runs up to 1000 steps) instead of a fixed 60.
 - **MCP run duration**: the per-run timeout cap rises from one hour to 24 hours, so long-running goals are no longer cut off at one hour.
 - **Automation tasks**: scheduled tasks can carry agent-preset/workspace templates, validate archived or read-only targets, and track execution after delivery; added `schedule_run` / `schedule_history`.
+- **MCP multi-run cleanup**: live steps are projected only for the current MCP chat, with size caps; finished runs release their agent, close their browser tabs and auto-archive their chat.
+- **Browser tab limits**: each MCP agent keeps at most 6 tabs and the whole app at most 24, evicting the oldest AI tabs without touching user tabs.
+- **MCP concurrency setting**: Settings → Tools → MCP → Agent control now adjusts the concurrent-run and max-depth limits, applied immediately and persisted.
+- **Chat group actions**: group headers show the running count; right-click archive/delete now processes finished chats only and skips running ones.
+- **Context compaction**: summary requests use a separate short output budget, so strict model servers no longer reject compaction because of an oversized output limit.
 
 ---
 
@@ -1185,8 +1220,5 @@
 - Offline map (MBTiles) prototype; plans (planning) management prototype.
 
 > Note: both were later moved out into the separate **SwarmPlanner** software together with the swarm planning capabilities.
-
-
-
 
 
