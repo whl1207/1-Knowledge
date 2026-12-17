@@ -8,38 +8,42 @@
   <div ref="shellRef" class="browser-agent-shell" :class="{ embedded: !!embedded, 'embedded-hidden': !!embedded && !paneVisible }">
     <!-- ====== ① 标签栏（36px，与主进程 TAB_BAR_H 一致；无边框窗口拖动区） ====== -->
     <div class="ba-tabbar">
-      <div
-        v-for="t in state.tabs"
-        :key="t.id"
-        class="ba-tab"
-        draggable="true"
-        :class="{
-          active: t.id === state.activeTabId && !settingsTabActive,
-          'ba-tab-drop-before': dropHint && dropHint.id === t.id && dropHint.pos === 'before',
-          'ba-tab-drop-after': dropHint && dropHint.id === t.id && dropHint.pos === 'after',
-        }"
-        @click="switchTab(t.id)"
-        @dragstart="tabDragStart(t.id, $event)"
-        @dragover.prevent="tabDragOver(t.id, $event)"
-        @dragleave="tabDragLeave"
-        @drop.prevent="tabDrop(t.id, $event)"
-        @dragend="tabDragEnd"
-        :title="t.url || (zh ? '新标签页' : 'New Tab') "
-      >
-        <i v-if="t.loading" class="fa ba-tab-favicon fa-spinner fa-spin"></i>
-        <img v-else-if="t.favicon" class="ba-tab-favicon-img" :src="t.favicon" alt="" draggable="false" />
-        <i v-else class="fa ba-tab-favicon fa-globe"></i>
-        <span class="ba-tab-title">
-          <i v-if="(t as any).agent" class="fa fa-android ba-tab-agent" :title="zh ? 'AI 会话标签 · 空闲后自动回收；点击即接管保留' : 'AI session tab · auto-recycled when idle; click to keep'" @click.stop="switchTab(t.id)"></i>
-          {{ t.title || (zh ? '新标签页' : 'New Tab') }}
-        </span>
-        <i class="fa fa-times ba-tab-close" :title="zh ? '关闭标签页' : 'Close tab'" @click.stop="closeTab(t.id)"></i>
-      </div>
-      <!-- 设置标签页（内部页，不在主进程标签集合里）：像 ego-lite 一样以标签形式打开 -->
-      <div v-if="settingsTabOpen" class="ba-tab ba-tab-settings" :class="{ active: settingsTabActive }" :title="settingsTabActive ? (zh ? '设置（正在显示）' : 'Settings (active)') : (zh ? '切换到设置标签' : 'Switch to settings tab')" @click="toggleSettingsTab">
-        <i class="fa ba-tab-favicon fa-cog"></i>
-        <span class="ba-tab-title">{{ zh ? '设置' : 'Settings' }}</span>
-        <i class="fa fa-times ba-tab-close" :title="zh ? '关闭设置' : 'Close settings'" @click.stop="closeSettingsTab"></i>
+      <!-- 标签条自己横向滚动；+ / 窗口按钮必须留在滚动区外，否则标签多时会被一起挤出可视区。 -->
+      <div ref="tabStripRef" class="ba-tab-strip" @wheel="onTabStripWheel">
+        <div
+          v-for="t in state.tabs"
+          :key="t.id"
+          :data-tab-id="t.id"
+          class="ba-tab"
+          draggable="true"
+          :class="{
+            active: t.id === state.activeTabId && !settingsTabActive,
+            'ba-tab-drop-before': dropHint && dropHint.id === t.id && dropHint.pos === 'before',
+            'ba-tab-drop-after': dropHint && dropHint.id === t.id && dropHint.pos === 'after',
+          }"
+          @click="switchTab(t.id)"
+          @dragstart="tabDragStart(t.id, $event)"
+          @dragover.prevent="tabDragOver(t.id, $event)"
+          @dragleave="tabDragLeave"
+          @drop.prevent="tabDrop(t.id, $event)"
+          @dragend="tabDragEnd"
+          :title="t.url || (zh ? '新标签页' : 'New Tab') "
+        >
+          <i v-if="t.loading" class="fa ba-tab-favicon fa-spinner fa-spin"></i>
+          <img v-else-if="t.favicon" class="ba-tab-favicon-img" :src="t.favicon" alt="" draggable="false" />
+          <i v-else class="fa ba-tab-favicon fa-globe"></i>
+          <span class="ba-tab-title">
+            <i v-if="(t as any).agent" class="fa fa-android ba-tab-agent" :title="zh ? 'AI 会话标签 · 空闲后自动回收；点击即接管保留' : 'AI session tab · auto-recycled when idle; click to keep'" @click.stop="switchTab(t.id)"></i>
+            {{ t.title || (zh ? '新标签页' : 'New Tab') }}
+          </span>
+          <i class="fa fa-times ba-tab-close" :title="zh ? '关闭标签页' : 'Close tab'" @click.stop="closeTab(t.id)"></i>
+        </div>
+        <!-- 设置标签页（内部页，不在主进程标签集合里）：像 ego-lite 一样以标签形式打开 -->
+        <div v-if="settingsTabOpen" :data-tab-id="SETTINGS_TAB_ID" class="ba-tab ba-tab-settings" :class="{ active: settingsTabActive }" :title="settingsTabActive ? (zh ? '设置（正在显示）' : 'Settings (active)') : (zh ? '切换到设置标签' : 'Switch to settings tab')" @click="toggleSettingsTab">
+          <i class="fa ba-tab-favicon fa-cog"></i>
+          <span class="ba-tab-title">{{ zh ? '设置' : 'Settings' }}</span>
+          <i class="fa fa-times ba-tab-close" :title="zh ? '关闭设置' : 'Close settings'" @click.stop="closeSettingsTab"></i>
+        </div>
       </div>
       <button class="ba-tab-add" :title="zh ? '新建标签页' : 'New tab'" @click="addTab()">
         <i class="fa fa-plus"></i>
@@ -507,6 +511,57 @@ const toggleSettingsTab = () => {
   if (settingsTabActive.value) return
   void activateSettingsTab()
 }
+// ===== 标签条横向滚动（不变量：标签有固定宽度，空间不够时滚动，绝不压扁到关闭键越界） =====
+const SETTINGS_TAB_ID = '__ba-settings-tab__'
+const tabStripRef = ref<HTMLElement | null>(null)
+const revealTab = (id: string | null, behavior: ScrollBehavior = 'smooth') => {
+  const strip = tabStripRef.value
+  if (!strip || !id) return
+  const tab = Array.from(strip.querySelectorAll<HTMLElement>('.ba-tab')).find(el => el.dataset.tabId === id)
+  if (!tab) return
+  const viewport = strip.getBoundingClientRect()
+  const rect = tab.getBoundingClientRect()
+  // 只移动标签条自己；同时避开固定宽度的 favicon/标题区与关闭键被滚动区裁掉。
+  if (rect.left < viewport.left) {
+    strip.scrollTo({ left: strip.scrollLeft - (viewport.left - rect.left), behavior })
+  } else if (rect.right > viewport.right) {
+    strip.scrollTo({ left: strip.scrollLeft + (rect.right - viewport.right), behavior })
+  }
+}
+const revealActiveTab = (behavior: ScrollBehavior = 'smooth') => {
+  revealTab(settingsTabActive.value ? SETTINGS_TAB_ID : state.activeTabId, behavior)
+}
+let revealRaf = 0
+/** 窗口/停靠侧栏尺寸变化后，下一帧再量标签位置（此时布局已稳定）。 */
+const queueRevealActiveTab = (behavior: ScrollBehavior = 'auto') => {
+  if (revealRaf) cancelAnimationFrame(revealRaf)
+  revealRaf = requestAnimationFrame(() => {
+    revealRaf = 0
+    revealActiveTab(behavior)
+  })
+}
+/** 鼠标只有竖直滚轮时也能横滚标签；横向手势、Ctrl+滚轮等保留原生行为。 */
+const onTabStripWheel = (e: WheelEvent) => {
+  const strip = tabStripRef.value
+  if (!strip || e.ctrlKey || e.altKey || e.metaKey) return
+  if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? strip.clientWidth : 1
+  const max = strip.scrollWidth - strip.clientWidth
+  if (max <= 0) return
+  const next = Math.max(0, Math.min(max, strip.scrollLeft + e.deltaY * unit))
+  if (next === strip.scrollLeft) return
+  e.preventDefault()
+  strip.scrollLeft = next
+}
+// 切标签 / 新开标签 / 关闭标签 / 拖拽重排 / 设置标签激活时，把当前标签带入可见区。
+watch(
+  () => `${settingsTabActive.value ? SETTINGS_TAB_ID : (state.activeTabId || '')}|${settingsTabOpen.value ? 1 : 0}|${state.tabs.map(t => t.id).join(',')}`,
+  async () => {
+    await nextTick()
+    revealActiveTab('smooth')
+  },
+  { flush: 'post' },
+)
 /** 顶部工具栏图标可见性（设置 → 浏览器 → 图标；旧配置默认全部显示） */
 const showBookmarksIcon = computed(() => store.UI.browserShowBookmarks !== false)
 const showDownloadsIcon = computed(() => store.UI.browserShowDownloads !== false)
@@ -592,7 +647,7 @@ const measureCompact = () => {
   const h = rect ? rect.height : (window.innerHeight || 0)
   compactNav.value = (w > 0 && w < COMPACT_W) || (h > 0 && h < COMPACT_H)
 }
-const onWinResize = () => { measureCompact() }
+const onWinResize = () => { measureCompact(); queueRevealActiveTab('auto') }
 // 紧凑状态变化 → 通知主进程调整网页视图顶部高度（停靠模式下位置完全由矩形上报决定，不需要通知）
 watch(compactNav, (c) => {
   if (props.embedded) return
@@ -1409,7 +1464,7 @@ onMounted(async () => {
     // 停靠：把（可能已存在的）标签视图挂到主窗口，并把矩形交回主进程
     await invoke('browser-agent:attach-dock', { owner: dockOwner }).catch(() => {})
     if (mainRef.value && typeof ResizeObserver !== 'undefined') {
-      dockObserver = new ResizeObserver(() => { measureCompact(); pushDockRect() })
+      dockObserver = new ResizeObserver(() => { measureCompact(); queueRevealActiveTab('auto'); pushDockRect() })
       dockObserver.observe(mainRef.value)
       // .ba-page 的高度会随状态栏升降动画变化（主矩形尺寸不变），单独观察才能让原生视图逐帧跟随
       if (pageRef.value) dockObserver.observe(pageRef.value)
@@ -1436,6 +1491,7 @@ onBeforeUnmount(() => {
   dockObserver?.disconnect(); dockObserver = null
   bodyObserver?.disconnect(); bodyObserver = null
   if (dockRaf) { cancelAnimationFrame(dockRaf); dockRaf = 0 }
+  if (revealRaf) { cancelAnimationFrame(revealRaf); revealRaf = 0 }
   // 离开时恢复被设置页隐藏的原生网页视图
   if (settingsTabActive.value) void invoke('browser-agent:set-overlay', { visible: false }).catch(() => {})
   // 离开侧栏：把原生视图从主窗口摘下来（标签与会话保留，下次停靠直接接着用）
@@ -1463,15 +1519,13 @@ onBeforeUnmount(() => {
 /* 原生网页视图在 DOM 之上：本面板被切走 / 被浮层盖住时整块让位（避免遮住别的界面） */
 .browser-agent-shell.embedded.embedded-hidden { visibility: hidden; }
 /* 侧栏里没有系统窗口：标签栏不再是拖动区 */
-.browser-agent-shell.embedded .ba-tabbar { -webkit-app-region: no-drag; }
+.browser-agent-shell.embedded .ba-tabbar { --ba-tab-w: 120px; -webkit-app-region: no-drag; }
 /* 窄侧栏（默认 360px 左右）下按紧凑模式排版：只留标签栏 + 地址栏，工具按钮换行交给 .ba-navbar 自身滚动 */
 .browser-agent-shell.embedded .ba-navbar { padding: 0 4px; gap: 4px; }
-.browser-agent-shell.embedded .ba-tab { flex: 0 1 120px; max-width: 150px; }
-/* 设置标签页（内部页） */
-.ba-tab-settings { flex: 0 0 auto; max-width: 130px; }
-.ba-tab-settings .ba-tab-favicon { color: var(--fontActiveColor); }
+.browser-agent-shell.embedded .ba-tab { padding: 0 4px 0 8px; gap: 4px; }
 /* ====== ① 标签栏：36px，与主进程 TAB_BAR_H 一致 ====== */
 .ba-tabbar {
+  --ba-tab-w: 176px;
   height: 36px;
   flex: 0 0 36px;
   display: flex;
@@ -1481,11 +1535,30 @@ onBeforeUnmount(() => {
   -webkit-app-region: drag;
   user-select: none;
   min-width: 0;
+  overflow: hidden;
 }
-.ba-tab {
-  flex: 0 1 180px;
+/* 只有标签自己滚动：+、空白拖动区和窗口按钮都是滚动区外的固定项。 */
+.ba-tab-strip {
+  display: flex;
+  align-items: stretch;
+  flex: 0 1 auto;
+  align-self: stretch;
   min-width: 0;
-  max-width: 220px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -webkit-app-region: no-drag;
+}
+.ba-tab-strip::-webkit-scrollbar { display: none; }
+.ba-tab {
+  /* 宽度固定、禁止收缩：不再把 16px 关闭键等子项挤出标签盒。 */
+  flex: 0 0 var(--ba-tab-w);
+  width: var(--ba-tab-w);
+  min-width: var(--ba-tab-w);
+  max-width: var(--ba-tab-w);
+  overflow: hidden;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1498,6 +1571,8 @@ onBeforeUnmount(() => {
   -webkit-app-region: no-drag;
   transition: background .12s, opacity .12s;
 }
+.ba-tab.ba-tab-settings { flex: 0 0 112px; width: 112px; min-width: 112px; max-width: 112px; }
+.ba-tab-settings .ba-tab-favicon { color: var(--fontActiveColor); }
 .ba-tab:hover { background: color-mix(in srgb, var(--fontColor) 5%, transparent); opacity: 1; }
 .ba-tab.active {
   opacity: 1;
@@ -1509,7 +1584,7 @@ onBeforeUnmount(() => {
 .ba-tab:active { cursor: grabbing; }
 .ba-tab-drop-before { box-shadow: inset 3px 0 0 0 var(--fontActiveColor); }
 .ba-tab-drop-after { box-shadow: inset -3px 0 0 0 var(--fontActiveColor); }
-.ba-tab-favicon { flex-shrink: 0; font-size: 11px; color: var(--fontActiveColor); }
+.ba-tab-favicon { flex: 0 0 auto; font-size: 11px; color: var(--fontActiveColor); }
 .ba-tab-favicon-img {
   flex-shrink: 0;
   width: 14px;
@@ -1528,19 +1603,21 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 .ba-tab-close {
-  flex-shrink: 0;
-  width: 16px;
-  height: 16px;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: 3px;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--fontColor);
   opacity: 0;
+  cursor: pointer;
   transition: opacity .12s, background .12s;
 }
-.ba-tab:hover .ba-tab-close { opacity: .7; }
+.ba-tab:hover .ba-tab-close,
+.ba-tab.active .ba-tab-close { opacity: .7; }
 .ba-tab-close:hover { opacity: 1 !important; background: color-mix(in srgb, var(--fontColor) 12%, transparent); }
 .ba-tab-add {
   flex-shrink: 0;
@@ -1560,6 +1637,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: stretch;
   align-self: stretch;
+  flex: 0 0 auto;
   -webkit-app-region: no-drag;
 }
 .ba-win-btn {
@@ -2214,14 +2292,15 @@ onBeforeUnmount(() => {
 
 /* ====== 自适应布局：窗口变窄时标签 / 导航栏 / 新标签页提示缩小；小窗书签去图标只显名称 ====== */
 @media (max-width: 900px) {
-  .ba-tab { flex: 0 1 132px; padding: 0 5px 0 7px; font-size: 11px; }
-  .ba-tab-close { width: 13px; height: 13px; }
+  .ba-tabbar { --ba-tab-w: 144px; }
+  .ba-tab { padding: 0 4px 0 8px; gap: 4px; font-size: 11px; }
   .ba-tab-favicon { font-size: 10px; }
   .ba-tab-favicon-img { width: 11px; height: 11px; }
   .ba-navbar { gap: 3px; padding: 0 6px; }
 }
 @media (max-width: 760px) {
-  .ba-tab { flex-basis: 106px; max-width: 150px; font-size: 10px; }
+  .ba-tabbar { --ba-tab-w: 124px; }
+  .ba-tab { font-size: 10px; }
   .ba-btn { width: 25px; height: 25px; font-size: 11px; }
   .ba-addr { height: 25px; padding: 0 8px; }
   .ba-addr-input { font-size: 11px; }
@@ -2247,7 +2326,7 @@ onBeforeUnmount(() => {
   .ba-home-row-host { display: none; } /* 窄窗列表：域名让位给名称 */
 }
 @media (max-width: 520px) {
-  .ba-tab { flex-basis: 84px; }
+  .ba-tabbar { --ba-tab-w: 112px; }
   .ba-home-bm-grid { grid-template-columns: repeat(auto-fill, minmax(68px, 1fr)); }
   .ba-home-bm-item { padding: 5px 6px; }
   .ba-home-bm-name { font-size: 10px; }

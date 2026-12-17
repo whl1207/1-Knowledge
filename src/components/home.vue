@@ -1134,31 +1134,9 @@
         <!-- 待执行队列面板（运行中按 Enter 入队 / Ctrl+Enter 插队的消息）
              投递前都是渲染层的事实源：可编辑、拖动排序、置顶插队、单条删除、批量清除 -->
         <div v-if="pendingQueue().length" class="pending-queue-panel">
-          <div class="pending-queue-header">
-            <i class="fa fa-tasks"></i>
-            <span>{{ store.locales=='zh' ? '待执行队列' : 'Queued' }} ({{ pendingQueue().length }})</span>
-            <span class="pending-queue-hint">
-              {{ store.locales=='zh' ? '运行中先排队；点「插话发送」才在下一个 step 生效' : 'queued while running — click Steer to deliver at the next step' }}
-            </span>
-            <span
-              v-if="isCurrentChatRunning && pendingQueue().length > 1"
-              class="pending-queue-steer-all"
-              :title="store.locales=='zh' ? '插话发送全部排队消息（按当前顺序）' : 'Steer all queued messages in order'"
-              @click.stop="steerAllPending"
-            >
-              <i class="fa fa-paper-plane"></i>
-            </span>
-            <span
-              class="pending-queue-clear"
-              :title="store.locales=='zh' ? `全部清除（${pendingQueue().length} 条）` : `Clear all (${pendingQueue().length})`"
-              @click="clearPendingQueueConfirmed"
-            >
-              <i class="fa fa-trash-o"></i>
-            </span>
-          </div>
           <div class="pending-queue-list scoll">
             <div
-              v-for="(pq, pi) in pendingQueue()"
+              v-for="pq in pendingQueue()"
               :key="pq.id"
               class="pending-queue-item"
               :class="{ 'pq-pinned': pq.pinned, 'pq-dragging': draggingPendingId === pq.id }"
@@ -1169,7 +1147,25 @@
               @dragend="draggingPendingId = ''"
               :title="pq.text"
             >
-              <span class="pending-queue-index" :class="{ pinned: pq.pinned }">{{ pi + 1 }}</span>
+              <template v-if="editingPendingId === pq.id">
+                <textarea
+                  class="pending-queue-edit-input"
+                  v-model="editingPendingText"
+                  rows="1"
+                  @keydown.enter.exact.prevent="commitPendingEdit(pq.id)"
+                  @keydown.esc.prevent="cancelPendingEdit"
+                  @click.stop
+                ></textarea>
+                <span class="pending-queue-actions">
+                  <span class="pq-action pq-action-save" :title="store.locales=='zh' ? '保存（Enter）' : 'Save (Enter)'" @click.stop="commitPendingEdit(pq.id)">
+                    <i class="fa fa-check"></i>
+                  </span>
+                  <span class="pq-action" :title="store.locales=='zh' ? '取消（Esc）' : 'Cancel (Esc)'" @click.stop="cancelPendingEdit">
+                    <i class="fa fa-times"></i>
+                  </span>
+                </span>
+              </template>
+              <template v-else>
               <span class="pending-queue-text">{{ pq.display || pq.text }}</span>
               <span class="pending-queue-actions">
                 <span
@@ -1183,34 +1179,10 @@
                 </span>
                 <span
                   class="pq-action"
-                  :class="{ active: pq.pinned }"
-                  :title="pq.pinned
-                    ? (store.locales=='zh' ? '取消置顶排队' : 'Cancel queue jump')
-                    : (store.locales=='zh' ? '置顶排队：排在普通排队之前（仍需点「插话发送」）' : 'Move to the front of the queue (still needs Steer)')"
-                  @click.stop="togglePendingItemPin(pq.id)"
-                >
-                  <i class="fa fa-bolt"></i>
-                </span>
-                <span
-                  class="pq-action"
-                  :title="store.locales=='zh' ? '编辑：取回输入框修改（投递前才能改）' : 'Edit: pull it back into the composer'"
+                  :title="store.locales=='zh' ? '编辑这条排队消息' : 'Edit this queued message'"
                   @click.stop="editPendingItem(pq.id)"
                 >
                   <i class="fa fa-pencil"></i>
-                </span>
-                <span
-                  class="pq-action"
-                  :title="store.locales=='zh' ? '上移一位' : 'Move up'"
-                  @click.stop="movePendingItem(pq.id, -1)"
-                >
-                  <i class="fa fa-chevron-up"></i>
-                </span>
-                <span
-                  class="pq-action"
-                  :title="store.locales=='zh' ? '下移一位' : 'Move down'"
-                  @click.stop="movePendingItem(pq.id, 1)"
-                >
-                  <i class="fa fa-chevron-down"></i>
                 </span>
                 <span
                   class="pq-action pq-action-remove"
@@ -1220,6 +1192,7 @@
                   <i class="fa fa-times"></i>
                 </span>
               </span>
+              </template>
             </div>
           </div>
         </div>
@@ -3110,6 +3083,37 @@ const MCP_GROUP_KEY = '__mcp_sessions__'
 /** 外部导入（微信等）会话的虚拟分组。 */
 const EXTERNAL_GROUP_KEY = '__external_sessions__'
 
+/**
+ * MCP 运行状态表：Home 左侧的“正在运行”不能直接用 chat.isGenerating 统计，
+ * 因为 agent_start 在 queued 阶段也会把新会话写成 isGenerating=true。
+ * 只有 Host 状态表里真正处于 running 的会话才计入；queued 单独排队，不冒充运行中。
+ */
+const mcpRunStatusTable = ref<Record<string, { status?: string }>>({})
+const mcpRunStatusReady = ref(false)
+let mcpRunStatusTimer: ReturnType<typeof setInterval> | null = null
+const refreshMcpRunStatus = async () => {
+  try {
+    const table = await mcpManager.getAgentStatusTable()
+    mcpRunStatusTable.value = table && typeof table === 'object' ? table : {}
+    mcpRunStatusReady.value = true
+  } catch {
+    // 旧主进程未提供状态表时保留 isGenerating 兜底，不能把运行中误判成空闲。
+    mcpRunStatusReady.value = false
+  }
+}
+const isMcpChatRunning = (chat: any): boolean => {
+  if (!mcpRunStatusReady.value) return chat?.isGenerating === true
+  return mcpRunStatusTable.value[String(chat?.id || '')]?.status === 'running'
+}
+onMounted(() => {
+  void refreshMcpRunStatus()
+  mcpRunStatusTimer = setInterval(() => { void refreshMcpRunStatus() }, 2000)
+})
+onBeforeUnmount(() => {
+  if (mcpRunStatusTimer) clearInterval(mcpRunStatusTimer)
+  mcpRunStatusTimer = null
+})
+
 const chatListEntries = computed<ChatListEntry[]>({
   get: () => {
     // 先按当前排序偏好排，再决定是顺序展示还是按工作区分组（组内同样是排好的顺序）
@@ -3152,7 +3156,7 @@ const chatListEntries = computed<ChatListEntry[]>({
             workspace: MCP_GROUP_KEY,
             label: 'MCP',
             mcpGroup: true,
-            runningCount: mcpItems.filter((x) => x.chat.isGenerating === true).length,
+            runningCount: mcpItems.filter((x) => isMcpChatRunning(x.chat)).length,
             totalCount: mcpItems.length,
           } : undefined,
           collapsed: mcpCollapsed,
@@ -4454,6 +4458,8 @@ const togglePendingItemPin = (id: string) => {
 
 /** 正在插话发送的队列条目（防连点；同一时间只投一条，保持顺序） */
 const steeringPendingId = ref('')
+const editingPendingId = ref('')
+const editingPendingText = ref('')
 
 /**
  * 手动「插话发送」：把一条排队消息通过 steer 通道投给正在执行的 agent，
@@ -4507,37 +4513,41 @@ const steerAllPending = async () => {
   }
 }
 
-/** 队列面板：把条目取回输入框编辑（编辑是队列独有的能力——投递出去后无法再改） */
+/** 队列面板：直接在队列条目上编辑（不把内容退回输入栏） */
 const editPendingItem = (id: string) => {
   const item = pendingQueue().find((it) => it.id === id)
   if (!item) return
-  // 取回输入区：文本还原成「用户输入」（去掉附件正文前缀），附件作为 chips 一起还原
-  const displayText = item.display || item.text
-  removePendingItem(id)
-  inputText.value = displayText
-  currentUploads.value = [
-    ...(item.fileAttachments || []).map((f) => ({
-      kind: 'file' as const,
-      data: '',
-      name: f.name,
-      size: f.content.length,
-      path: f.path,
-      parsedContent: f.content,
-      charCount: f.charCount,
-    })),
-    ...(item.images || []).map((url, i) => ({
-      kind: 'image' as const,
-      data: url,
-      name: (store.locales == 'zh' ? '图片' : 'image') + '-' + (i + 1),
-      size: 0,
-    })),
-  ]
-  saveChats()
+  editingPendingId.value = id
+  editingPendingText.value = item.display || item.text
   void nextTick(() => {
-    const el = document.querySelector<HTMLTextAreaElement>('.message-input')
+    const el = document.querySelector<HTMLTextAreaElement>('.pending-queue-edit-input')
     el?.focus()
     el?.setSelectionRange(el.value.length, el.value.length)
   })
+}
+
+const cancelPendingEdit = () => {
+  editingPendingId.value = ''
+  editingPendingText.value = ''
+}
+
+/** 保存队列内联编辑：保留附件上下文，只替换用户输入部分。 */
+const commitPendingEdit = (id: string) => {
+  const item = pendingQueue().find((it) => it.id === id)
+  if (!item) { cancelPendingEdit(); return }
+  const display = editingPendingText.value.trim()
+  if (!display) {
+    ElMessage.warning(store.locales == 'zh' ? '内容不能为空' : 'Message cannot be empty')
+    return
+  }
+  const fileBlocks = (item.fileAttachments || []).map((f) =>
+    `[文件: ${f.name} (${f.charCount}字)]\n\`\`\`\n${f.content}\n\`\`\``
+  )
+  const fileContext = fileBlocks.join('\n\n')
+  const text = fileContext ? `${fileContext}\n\n${display}` : display
+  updatePendingItem(id, { text, display })
+  cancelPendingEdit()
+  saveChats()
 }
 
 /** 队列面板：全部清除（带确认） */
@@ -13135,10 +13145,14 @@ const setLiveStepMode = (mode: string) => {
 }
 
 /** 运行中是否只显示当前一步（用户点开过程后临时完整显示）。 */
+const hasLiveToolUnit = (message: any): boolean =>
+  (message?.executionUnits || []).some((u: any) => u && u.stepType !== 'reasoning'
+    && u.stepType !== 'content' && u.stepType !== 'guidance')
+
 const isLiveStepCollapsed = (message: any): boolean => {
   if (currentChat.value?.isGenerating !== true || liveStepPolicy.value !== 'current' || !message?.isExecuting) return false
   const units = message?.executionUnits || []
-  if (units.length <= 1) return false
+  if (units.length <= 1 || !hasLiveToolUnit(message)) return false
   return liveStepExpanded.value[String(Number(message?.timestamp) || 0)] !== true
 }
 
@@ -13149,6 +13163,7 @@ const showLiveStepHeader = (message: any): boolean => {
     && liveStepPolicy.value === 'current'
     && !!message?.isExecuting
     && (message?.executionUnits?.length || 0) > 1
+    && hasLiveToolUnit(message)
 }
 
 const toggleLiveStepExpanded = (message: any) => {
@@ -13162,6 +13177,9 @@ const unfoldedTurns = ref<Record<string, boolean>>({})
 /** 这一轮是否**可以**折叠（档位允许 + 跑完并记了耗时 + 确有工具步骤） */
 const canFoldTurn = (message: any): boolean => {
   if (!stepPolicy.value.foldCompletedTurns) return false
+  // 运行中的轮次不能出现「收起过程」的完成态折叠行。
+  // MCP 快照在运行中也会写入 executionTime，旧判断会把它误认为已完成轮次。
+  if (message?.isExecuting) return false
   const units = (message?.executionUnits || []) as any[]
   const hasToolUnit = units.some((u) => u && u.description
     && u.stepType !== 'content' && u.stepType !== 'guidance' && u.stepType !== 'reasoning')
@@ -16210,68 +16228,18 @@ select {
 .deliverable-item:hover .deliverable-open { opacity: 1; color: var(--fontActiveColor); }
 
 .pending-queue-panel {
-  margin-bottom: 5px;
-  border: 1px solid var(--borderColor, #333);
-  border-left: 2px solid #f39c12;
-  border-radius: 6px;
-  padding: 6px 8px;
-  flex-shrink: 0;
-}
-.pending-queue-header {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
   margin-bottom: 4px;
-}
-.pending-queue-hint {
-  font-size: 10px;
-  font-weight: 400;
-  opacity: .55;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.pending-queue-steer-all {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 3px;
-  cursor: pointer;
-  font-size: 11px;
-  color: #13a8a8;
-  opacity: .8;
-  transition: all .15s;
-}
-.pending-queue-steer-all:hover { opacity: 1; background-color: var(--menuActiveColor); }
-.pending-queue-steer-all + .pending-queue-clear { margin-left: 0; }
-.pending-queue-clear {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 3px;
-  cursor: pointer;
-  font-size: 11px;
-  opacity: .65;
-  transition: all .15s;
-}
-.pending-queue-clear:hover {
-  opacity: 1;
-  background-color: var(--menuActiveColor);
-  color: var(--fontActiveColor);
+  border: 1px solid var(--borderColor, #333);
+  border-radius: 6px;
+  padding: 4px 5px;
+  background: var(--backgroundColor);
+  flex-shrink: 0;
 }
 .pending-queue-list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  max-height: 108px;
+  gap: 1px;
+  max-height: 112px;
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
@@ -16284,33 +16252,20 @@ select {
 .pending-queue-item {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   font-size: 12px;
-  padding: 2px 4px;
-  border-radius: 3px;
+  padding: 3px 4px;
+  border-radius: 4px;
   cursor: grab;
   transition: background-color .15s;
 }
 .pending-queue-item:hover { background-color: rgba(128, 128, 128, 0.08); }
 .pending-queue-item.pq-dragging { opacity: .45; }
-/* 已插队（Ctrl+Enter）：左侧高亮细条 + 更醒目的序号 */
+/* 已插队（Ctrl+Enter）：左侧高亮细条 */
 .pending-queue-item.pq-pinned {
   background-color: rgba(243, 156, 18, 0.10);
   box-shadow: inset 2px 0 0 #f39c12;
 }
-.pending-queue-index {
-  flex-shrink: 0;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background-color: rgba(243, 156, 18, 0.18);
-  color: #f39c12;
-  font-size: 10px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-.pending-queue-index.pinned { background-color: #f39c12; color: #fff; }
 .pending-queue-text {
   flex: 1;
   min-width: 0;
@@ -16318,12 +16273,29 @@ select {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.pending-queue-edit-input {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  box-sizing: border-box;
+  padding: 2px 5px;
+  border: 1px solid var(--borderColor, #333);
+  border-radius: 3px;
+  background: var(--backgroundColor);
+  color: var(--fontColor);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  resize: none;
+  overflow: auto;
+}
+.pending-queue-edit-input:focus { outline: none; border-color: var(--fontActiveColor, #4c9aff); }
 .pending-queue-actions {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
-  opacity: 0;
+  opacity: .72;
   transition: opacity .15s;
 }
 .pending-queue-item:hover .pending-queue-actions { opacity: 1; }
@@ -16345,8 +16317,6 @@ select {
   background-color: var(--menuActiveColor);
   color: var(--fontActiveColor);
 }
-/* 已插队条目的 ⚡ 常亮（面板收起悬停也能看出这条要插队） */
-.pq-action.active { opacity: 1; color: #f39c12; }
 .pq-action-steer { color: #13a8a8; }
 .pq-action-steer:hover { color: #13a8a8; }
 .pq-action-steer.active { color: #13a8a8; }

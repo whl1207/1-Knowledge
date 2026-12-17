@@ -7,6 +7,23 @@
 
 ---
 
+## 2026-12-17
+
+### Improved
+
+- **Browser tab bar**: tabs keep a fixed width and the strip scrolls horizontally, so the new-tab and window buttons stay visible, the active tab auto-scrolls into view, and the close button is never squeezed.
+- **Pending queue**: removed the header and hint and kept only per-item edit, delete and steer actions; editing is now inline with `Enter` to save and `Esc` to cancel.
+- **MCP live process display**: live process folding appears only after tool steps exist; reasoning alone no longer shows “Running · Hide process”, and running turns no longer render the completed-state fold row.
+- **Site data clearing**: site data can be cleared when the cookie count is zero but storage still has bytes, and the confirmation dialog shows the occupied size.
+
+### Fixed
+
+- **MCP reasoning level**: the reasoning effort passed by MCP is written into the chat config, so Home shows the actual level instead of falling back to the global setting.
+- **MCP running count**: the MCP group in Home now counts only `running` chats from the host status table; `queued` runs are no longer counted as running.
+- **MCP startup index overwrite**: concurrent MCP session saves at startup no longer overwrite `chats-index.json`, so historical chats no longer disappear from the list.
+
+---
+
 ## 2026-12-14
 
 ### Improved
@@ -1220,5 +1237,4 @@
 - Offline map (MBTiles) prototype; plans (planning) management prototype.
 
 > Note: both were later moved out into the separate **SwarmPlanner** software together with the swarm planning capabilities.
-
 

@@ -15,7 +15,7 @@
       <button class="bsd-btn" :disabled="busy" @click="refresh">
         <i class="fa fa-refresh" :class="{ 'fa-spin': busy }"></i>{{ zh ? '刷新' : 'Refresh' }}
       </button>
-      <button class="bsd-btn bsd-danger" :disabled="busy || cookies === 0" @click="clearAll">
+      <button class="bsd-btn bsd-danger" :disabled="busy || (cookies === 0 && bytes === 0)" @click="clearAll">
         <i class="fa fa-trash-o"></i>{{ zh ? '清除站点数据' : 'Clear site data' }}
       </button>
     </div>
@@ -61,7 +61,9 @@ const refresh = async () => {
 const clearAll = async () => {
   try {
     await ElMessageBox.confirm(
-      zh.value ? `将清除浏览器内的 Cookie/站点存储（当前 ${cookiesText.value}），之后需要重新登录网站。收藏与历史不受影响。` : `Clear browser cookies and site storage (${cookiesText.value}); you will need to sign in again. Bookmarks and history are kept.`,
+      zh.value
+        ? `将清除浏览器内的 Cookie/站点存储（当前 ${cookiesText.value}${bytesText.value ? ' · ' + bytesText.value : ''}），之后需要重新登录网站。收藏与历史不受影响。`
+        : `Clear browser cookies and site storage (${cookiesText.value}${bytesText.value ? ' · ' + bytesText.value : ''}); you will need to sign in again. Bookmarks and history are kept.`,
       zh.value ? '清除站点数据' : 'Clear site data',
       { confirmButtonText: zh.value ? '清除' : 'Clear', cancelButtonText: zh.value ? '取消' : 'Cancel', type: 'warning' },
     )

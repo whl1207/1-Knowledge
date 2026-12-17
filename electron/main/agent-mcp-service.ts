@@ -715,6 +715,9 @@ async function startRun(args: any): Promise<any> {
       temperature: Number(args?.temperature ?? 0.2),
       maxTokens: 256000,
       stream: true,
+      // 让 Home 的思考强度指示器显示本次 MCP 实际使用的档位，
+      // 而不是回退到全局设置。
+      reasoningEffort: String(providerInfo.llmConfig?.think || 'none'),
       functionIndex: 0,
       kbTopK: 5,
       retrievalStrategy: 'similarity',

@@ -239,6 +239,9 @@ function scheduleIndexWrite(): void {
 }
 
 function putSummary(chat: any): void {
+  // 不能在索引尚未加载时直接建空 Map：启动期并发保存 MCP 新会话会把
+  // 已有索引整体覆盖成「只剩当前新建的会话」。这里同步读回已有索引再合并。
+  if (!indexMap) ensureIndexMapSync()
   if (!indexMap) indexMap = new Map()
   indexMap.set(String(chat.id), summaryOf(chat))
   scheduleIndexWrite()
@@ -467,6 +470,7 @@ async function saveWindowedChat(chat: any): Promise<void> {
 
 async function doSaveChat(chat: any): Promise<void> {
   if (!chat || !chat.id || chat._lazy === true) return
+  await ensureIndex()
   const id = String(chat.id)
   if (chat.__windowed === true) {
     await saveWindowedChat(chat)
