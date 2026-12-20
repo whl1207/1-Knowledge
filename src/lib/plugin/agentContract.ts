@@ -21,7 +21,7 @@
  *    「零权限插件 → 委派一个带 read_file 的预设 → 拿回任意文件内容」这条真实提权链。
  */
 
-import { CAPABILITY_TOOL_SLOTS } from '@/lib/agent/capabilities'
+import { TOOL_GROUPS } from '@/lib/agent/toolGroups'
 import { checkGrantAccess } from '@/shared/pluginGrantPaths'
 import type { PluginPermission } from '@/types/plugin'
 
@@ -230,79 +230,34 @@ export function toIpcSafe<T>(value: T, label: string): T {
 // 工具分层（D5）
 // ---------------------------------------------------------------------------
 
-export type DelegationTier = 'safe' | 'gated' | 'denied'
-
-/** 可以由**用户在面板里按插件放宽**的两类（其余 category 永不放宽） */
-export type DelegationRelax = 'fs' | 'mcp'
+/**
+ * 可以按插件授权的能力域。分类直接复用「工具管理」页的 TOOL_GROUPS，
+ * 不在权限页另造一套与工具面板不一致的分类。
+ *
+ * 全部分类都可在权限页配置，默认全部关闭。
+ */
+export type DelegationRelax = 'files' | 'web' | 'code' | 'knowledge' | 'subagent' | 'team' | 'browser' | 'browserExtra' | 'integration'
 
 /** 用户按插件给出的放宽开关（落在主进程，见 electron/main/plugin-agent-config.ts） */
 export interface DelegationRelaxFlags {
-  fs?: boolean
-  mcp?: boolean
+  /** 对话与计划：默认关闭；用户显式开启后可用。 */
+  interaction?: boolean
+  files?: boolean
+  web?: boolean
+  code?: boolean
+  knowledge?: boolean
+  subagent?: boolean
+  team?: boolean
+  browser?: boolean
+  browserExtra?: boolean
+  integration?: boolean
 }
 
 /**
- * 能力槽 → 委派分层。**建在 `CAPABILITY_TOOL_SLOTS` 这张既有权威表上**，不另编工具名清单
- * （否则新增工具时两处必然漂移——这个项目已经吃过这种亏）。
+ * 由「工具管理」的能力域表 TOOL_GROUPS 推导“允许委派”的工具集合。
+ * 未授权的能力域不放行；files 仍保留双条件：用户授权 + 插件自己声明 fs。
  *
- * - `safe`：与用户数据/环境无关，直接放行（交互与元信息类）
- * - `gated`：需要插件**自己**先声明对应权限（`needs`）才放行
- * - `denied`：默认不放行；带 `relaxable` 的可以由用户按插件放宽（见下）
- *
- * ### `relaxable` 的边界（重要）
- *
- * `fs` / `mcp` 两档**默认拒绝**，但用户在「设置 → 插件 → 插件权限」里可以按插件放开：
- * - `fs` 还需插件**自己声明了 `fs` 权限**（双条件：用户信任它的文件能力 + 明确开了委派文件工具）。
- *   只声明了 `agent.run` 的插件不该经由委派获得文件能力。
- * - `mcp` 只需用户开关 —— 因为 MCP 服务本身是**用户配置的**，插件只能按 id 引用，不能自定义服务。
- *
- * **永不放宽**的四个：`executeCode` / `runShell` / `skills` / `runSubagent`。理由：
- * 命令执行与代码执行插件想干就自己声明 `shell` 走 `ctx.host.runShell`（那条有独立审批），
- * 不该从委派这条侧门进来；递归委派则与 `maxDepth=1` 的结构性事实冲突。
- */
-export const DELEGATION_SLOT_TIERS: Record<
-  string,
-  { tier: DelegationTier; needs?: PluginPermission; relaxable?: DelegationRelax }
-> = {
-  // 交互与元信息：不碰用户数据、不碰环境
-  askUser: { tier: 'safe' },
-  updatePlan: { tier: 'safe' },
-  updateTodo: { tier: 'safe' },
-  // 运行状态上报：只写自己的状态（可能进用户的「待我处理」面板），不碰数据/环境
-  reportStatus: { tier: 'safe' },
-  // 受权限门控（不可放宽：门槛就是插件自己的权限声明）
-  webSearch: { tier: 'gated', needs: 'net' },
-  browseWebsites: { tier: 'gated', needs: 'net' },
-  accessKnowledgeBase: { tier: 'gated', needs: 'fs' },
-  // 默认拒绝、可由用户按插件放宽
-  readFiles: { tier: 'denied', relaxable: 'fs' },
-  listDirs: { tier: 'denied', relaxable: 'fs' },
-  writeFiles: { tier: 'denied', relaxable: 'fs' },
-  presentFiles: { tier: 'denied', relaxable: 'fs' },
-  mcpAccess: { tier: 'denied', relaxable: 'mcp' },
-  // 永不放宽
-  executeCode: { tier: 'denied' },
-  runShell: { tier: 'denied' },
-  skills: { tier: 'denied' },
-  runSubagent: { tier: 'denied' },
-}
-
-/** 未登记分层的槽位被发现的清单（自测断言它为空；调用侧按 fail-closed 处理） */
-export function untieredSlots(): string[] {
-  return CAPABILITY_TOOL_SLOTS.map((s) => s.key).filter((k) => !(k in DELEGATION_SLOT_TIERS))
-}
-
-/** 永不放宽的槽位（自测拿它断言"开关全开也进不来"） */
-export function neverRelaxableSlots(): string[] {
-  return Object.entries(DELEGATION_SLOT_TIERS)
-    .filter(([, r]) => r.tier === 'denied' && !r.relaxable)
-    .map(([k]) => k)
-}
-
-/**
- * 由能力槽表推导出"允许委派"的工具名集合（fail-closed：未登记槽位的工具**不在**集合里）。
- *
- * @param relax 用户按插件给出的放宽开关；缺省即全关（= 面板出现之前的行为）
+ * @param relax 用户按插件给出的能力域开关；缺省即除基础交互能力外全部关闭
  */
 export function delegableToolSet(
   permissions: readonly PluginPermission[],
@@ -310,17 +265,47 @@ export function delegableToolSet(
 ): Set<string> {
   const allowed = new Set<string>()
   const has = (p: PluginPermission) => permissions.includes(p)
-  for (const slot of CAPABILITY_TOOL_SLOTS) {
-    const rule = DELEGATION_SLOT_TIERS[slot.key]
-    if (!rule) continue // 未登记 → 不放行
-    if (rule.tier === 'denied') {
-      if (!rule.relaxable) continue
-      // fs 档是**双条件**：用户开了开关，且插件自己声明过 fs 权限
-      if (rule.relaxable === 'fs' && !(relax?.fs === true && has('fs'))) continue
-      if (rule.relaxable === 'mcp' && relax?.mcp !== true) continue
+  for (const group of TOOL_GROUPS) {
+    for (const tool of group.tools) {
+      let ok = false
+      switch (group.id) {
+        case 'interaction':
+          // 对话与计划：与其它能力域一样，默认关闭，显式开启后放行。
+          ok = relax?.interaction === true
+          break
+        case 'files':
+          // 文件能力仍是双条件：用户授权 + 插件代码声明 fs。
+          ok = relax?.files === true && has('fs')
+          break
+        case 'knowledge':
+          // 知识库检索保留旧 fs 能力；技能与知识库一起受 knowledge 能力域控制。
+          ok = relax?.knowledge === true || (has('fs') && tool === 'kb_search')
+          break
+        case 'web':
+          // 兼容旧插件：声明 net 的插件仍保留联网检索；否则由用户授权 web。
+          ok = relax?.web === true || has('net')
+          break
+        case 'browser':
+          ok = relax?.browser === true || has('net')
+          break
+        case 'browser-extra':
+          ok = relax?.browserExtra === true || has('net')
+          break
+        case 'code':
+          ok = relax?.code === true
+          break
+        case 'subagent':
+          ok = relax?.subagent === true
+          break
+        case 'team':
+          ok = relax?.team === true
+          break
+        case 'integration':
+          ok = relax?.integration === true
+          break
+      }
+      if (ok) allowed.add(tool)
     }
-    if (rule.tier === 'gated' && rule.needs && !has(rule.needs)) continue
-    for (const t of slot.tools) allowed.add(t)
   }
   return allowed
 }
@@ -336,9 +321,9 @@ export interface DelegableToolFilterResult {
  * 计算被委派 agent 的工具白名单（**权限天花板在这一层**）。
  *
  * @param requestedTools 这次委派**声明想要**的工具：预设的白名单，或插件自己申请的那一份
- *   （插件可自定义工具面 —— 它只是"申请"，仍然要过这里）。`null` = 没声明（退化为"能力槽允许集"）。
+ *   （插件可自定义工具面 —— 它只是"申请"，仍然要过这里）。`null` = 没声明（退化为能力域允许集）。
  * @param pluginOwnTools 该插件自己注册的工具名（属于它的既有能力，但仍需出现在 `requestedTools` 里）
- * @param relax 用户在面板里按插件给出的放宽开关（见 `DELEGATION_SLOT_TIERS` 的说明）
+ * @param relax 用户在面板里按插件给出的能力域开关（见 `TOOL_GROUPS`）
  */
 export function delegableToolFilter(input: {
   requestedTools: string[] | null
@@ -349,7 +334,7 @@ export function delegableToolFilter(input: {
   const allowedBySlot = delegableToolSet(input.pluginPermissions, input.relax)
   for (const t of input.pluginOwnTools ?? []) allowedBySlot.add(t)
 
-  // 没声明想要哪些（null/undefined）→ 退化为能力槽允许集（**不是**"全放行"）。fail-closed。
+  // 没声明想要哪些（null/undefined）→ 退化为能力域允许集（**不是**"全放行"）。fail-closed。
   if (!Array.isArray(input.requestedTools)) {
     return { allowed: [...allowedBySlot].sort(), denied: [] }
   }
@@ -594,4 +579,3 @@ export function withWorkRootHint(systemPrompt: string | undefined, cwd: string):
   ].join('\n')
   return base ? `${base}\n\n${hint}` : hint
 }
-

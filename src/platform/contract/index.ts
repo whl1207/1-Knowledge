@@ -374,6 +374,8 @@ export interface WindowPort {
 export interface ShellPort {
   /** 用系统默认应用打开路径 */
   openWithSystemApp(path: string): Promise<{ success: boolean; error?: string }>
+  /** 打开系统的「打开方式」选择器，让用户选择用哪个应用打开 */
+  openWithDialog(path: string): Promise<{ success: boolean; error?: string }>
   /** 在系统文件管理器中定位该路径 */
   revealInFolder(path: string): Promise<boolean>
   /** 历史通道：用系统默认应用打开（不存在时静默忽略） */

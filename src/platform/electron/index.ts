@@ -470,6 +470,12 @@ const shellPort: ShellPort = {
     return api.invoke('openWithSystemApp', path)
   },
 
+  async openWithDialog(path) {
+    const api = ipc()
+    if (!api?.invoke) return { success: false, error: 'IPC 不可用（请在 Electron 中运行）' }
+    return api.invoke('openWithDialog', path)
+  },
+
   async revealInFolder(path) {
     const api = ipc()
     if (!api?.invoke) return false

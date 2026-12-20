@@ -483,6 +483,7 @@ const windowPort: WindowPort = {
 
 const shellPort: ShellPort = {
   async openWithSystemApp() { return { success: false, error: 'not-supported' } },
+  async openWithDialog() { return { success: false, error: 'not-supported' } },
   async revealInFolder() { return false },
   async openByApp() { /* 无系统集成 */ },
   async registerShortcut() { return { success: false, error: 'not-supported' } },

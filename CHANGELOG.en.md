@@ -7,6 +7,20 @@
 
 ---
 
+## 2026-12-20
+
+### Improved
+
+- **Deliverable actions**: added “Open in side panel”, “Reveal in folder” and “Open with…” buttons on the right of each deliverable, so files can open in the side panel, be located directly, or open through the system app picker.
+- **Plugin permissions**: capabilities now follow the Tool Management groups (Conversation & Plan, Files & Folders, Web Search, Code & Shell, Knowledge & Skills, Subagents, Agent Teams, Browser Automation, Browser Extras and MCP & Plugins), are off by default, and can be configured per plugin.
+- **Plugin permissions page**: switched to a compact multi-column card layout with declared permissions at each card’s top-right, a top toolbar with search and “enabled only” filtering, and icon-only refresh, filter and save actions with hover tooltips.
+- **Open deliverables in side panel**: fixed the embedded Office editor staying invisible when the side panel’s opening animation reported its bounds before the native view was ready; Word keeps its native Office view and the tab-icon menu still lists all views.
+- **Knowledge file tab view menu**: view selection now uses a non-focusable frameless floating menu that keeps the original dark style and Font Awesome icons; it floats above the Office editor without hiding, shrinking or shifting it, so the editor stays exactly as it was while the menu is open.
+- **Side panel resize**: moved the width-drag hot zone 8px to the left of the sidebar border so native views such as Office no longer cover it; dragging now continues smoothly across native views.
+- **Chat header stats**: when the chat header is narrow, turn/step, token, speed, cache and context usage stats collapse into one summary icon with the full information shown in its hover title.
+
+---
+
 ## 2026-12-17
 
 ### Improved
@@ -15,6 +29,10 @@
 - **Pending queue**: removed the header and hint and kept only per-item edit, delete and steer actions; editing is now inline with `Enter` to save and `Esc` to cancel.
 - **MCP live process display**: live process folding appears only after tool steps exist; reasoning alone no longer shows “Running · Hide process”, and running turns no longer render the completed-state fold row.
 - **Site data clearing**: site data can be cleared when the cookie count is zero but storage still has bytes, and the confirmation dialog shows the occupied size.
+- **MCP agent_list performance**: with many historical runs the list now returns the latest 300 entries and omits final output by default; `limit`, `offset`, `status`, `active_only` and `include_output` are supported to avoid timeouts.
+- **MCP run cleanup**: added `agent_cleanup` for removing finished runs; Home chats are kept by default, and `delete_chats` removes the chat archives explicitly.
+- **MCP run memory retention**: finished runs are kept for 6 hours and at most 200 entries by default, while status polling returns only active or queued chats, so memory and status queries stop growing during long sessions.
+- **Crash evidence retention**: startup no longer overwrites existing crash logs; OOM and renderer-exit records are appended and rotated, and a crashed main window reloads when the app is launched again.
 
 ### Fixed
 
@@ -1237,4 +1255,3 @@
 - Offline map (MBTiles) prototype; plans (planning) management prototype.
 
 > Note: both were later moved out into the separate **SwarmPlanner** software together with the swarm planning capabilities.
-

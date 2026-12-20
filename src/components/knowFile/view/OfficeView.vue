@@ -44,6 +44,9 @@ import {
   onOfficeEvent,
   isOfficeRuntime,
   registerOfficeViewVisibility,
+  getOfficeViewsAvoidRect,
+  registerOfficeViewAvoid,
+  type OfficeViewAvoidRect,
   type OfficeEditorType,
 } from '@/lib/knowFile/office'
 
@@ -80,6 +83,21 @@ const label = computed(() => (type.value ? LABELS[type.value] : ''))
 let observer: ResizeObserver | null = null
 let offEvent: (() => void) | null = null
 let boundsRaf = 0
+let avoidRect: OfficeViewAvoidRect | null = getOfficeViewsAvoidRect()
+let unregisterAvoid: (() => void) | null = null
+
+/** 当前视图菜单（DOM 浮层）所在区域：Office 缩到菜单下方，整块编辑区保持可见而不是被隐藏。 */
+function effectiveBoundsRect() {
+  const rect = officeRectOf(hostRef.value)
+  if (!rect || !avoidRect) return rect
+  const a = avoidRect
+  const overlaps = a.right > rect.x && a.left < rect.x + rect.width && a.bottom > rect.y && a.top < rect.y + rect.height
+  if (!overlaps) return rect
+  const top = Math.min(rect.y + rect.height, Math.max(rect.y, a.bottom))
+  const height = rect.y + rect.height - top
+  if (height <= 0) return null
+  return { x: rect.x, y: top, width: rect.width, height }
+}
 
 /** 上报占位矩形（合并到下一帧，避免拖拽窗口时高频 IPC） */
 function pushBounds() {
@@ -87,7 +105,7 @@ function pushBounds() {
   boundsRaf = requestAnimationFrame(() => {
     boundsRaf = 0
     if (!viewId.value) return
-    officeSetBounds(viewId.value, officeRectOf(hostRef.value))
+    officeSetBounds(viewId.value, effectiveBoundsRect())
   })
 }
 
@@ -103,6 +121,13 @@ async function open() {
   if (res.ok && res.viewId) {
     viewId.value = res.viewId
     unregisterVisibility = registerOfficeViewVisibility((visible) => setVisible(visible))
+    avoidRect = getOfficeViewsAvoidRect()
+    unregisterAvoid = registerOfficeViewAvoid((rect) => { avoidRect = rect; pushBounds() })
+    // 宿主可能在打开动画中（例如右侧栏从 0 宽度滑入）先上报了较小的占位矩形；
+    // 那时 viewId 还没回来，ResizeObserver 的上报会被忽略。打开完成后按当前布局补报一次。
+    await nextTick()
+    pushBounds()
+    void officeRefresh(viewId.value)
     if (store.settingsOpen) void officeSetVisible(viewId.value, false)
   } else {
     error.value = res.error || (zh.value ? '编辑器启动失败' : 'Failed to start editor')
@@ -119,6 +144,8 @@ async function close(notifyCancel = true): Promise<boolean> {
     viewId.value = ''
     unregisterVisibility?.()
     unregisterVisibility = null
+    unregisterAvoid?.()
+    unregisterAvoid = null
     return true
   }
   // 用户点了「取消」：视图仍在主进程里；恢复显示并让父组件切回来
@@ -211,6 +238,8 @@ onMounted(async () => {
 onBeforeUnmount(async () => {
   unregisterVisibility?.()
   unregisterVisibility = null
+  unregisterAvoid?.()
+  unregisterAvoid = null
   window.removeEventListener('resize', pushBounds)
   if (boundsRaf) cancelAnimationFrame(boundsRaf)
   observer?.disconnect()

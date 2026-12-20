@@ -1193,6 +1193,12 @@ function makeShellPort(deps: AndroidDeps): ShellPort {
       if (!payload) return { success: false, error: '文件不存在或无法共享' }
       return await shareAdapter.open(payload)
     },
+    async openWithDialog(path) {
+      // Android 的分享/打开面板本身就是应用选择器。
+      const payload = await sharePayloadOf(deps, path)
+      if (!payload) return { success: false, error: '文件不存在或无法共享' }
+      return await shareAdapter.open(payload)
+    },
     /** 安卓没有「在文件管理器中定位」的通用接口 */
     async revealInFolder() { return false },
     async openByApp() { /* 历史通道：新代码请用 openWithSystemApp */ },

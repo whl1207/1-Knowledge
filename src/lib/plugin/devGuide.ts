@@ -611,15 +611,14 @@ export const PLUGIN_DEV_FAQ: readonly PluginDevFaq[] = [
     qZh: '想让被委派的智能体读文件 / 用 MCP，或者它为什么没有 read_file / shell？',
     qEn: 'The delegated agent should read files or use MCP — or why does it lack read_file / shell?',
     aZh: '默认**不给**（防止"零权限插件 → 委派一个能读文件的预设 → 拿回任意文件"）。'
-      + '要放开得让用户在「设置 → 插件 → 权限」里给**你这个插件**勾上「文件工具」或「MCP」——文件工具还需要你自己声明 `fs` 权限（双条件）。'
-      + '你也可以在 `ctx.agent.run` / `ctx.agents.create` 的 overrides 里用 `tools` / `mcpServerIds` 申请（MCP 按 id 引用用户已配置并启用的服务），'
-      + '但宿主仍按上面的开关裁剪，裁掉了什么可以在插件日志里看到。'
-      + '命令执行 / 代码执行 / 技能 / 递归委派**永不放宽**：要做这些请让插件自己声明 `shell` 权限走 `ctx.host.runShell`；'
-      + '读自己目录内的文件用 `ctx.fs`（插件目录内免授权）。',
+      + '用户在「设置 → 插件 → 权限」里按「工具管理」的能力域给**你这个插件**授权：对话与计划、文件与目录（还需自己声明 `fs`）、联网搜索、代码与命令、知识与技能、子代理、Agent Teams、浏览器自动化、浏览器扩展工具、MCP 与插件；全部默认关闭。'
+      + '你可以在 `ctx.agent.run` / `ctx.agents.create` 的 overrides 里用 `tools` / `mcpServerIds` 申请（省略 `tools` 时使用宿主按能力域解析的完整工具集），'
+      + '宿主仍按能力域裁剪，裁掉了什么可在插件日志 / `res.deniedTools` 里看到。'
+      + '代码与命令、子代理、Agent Teams、浏览器自动化属于高风险能力域，需用户显式授权；读自己目录内的文件仍可用 `ctx.fs`（插件目录内免授权）。',
     aEn: 'Not granted by default (this blocks “zero-permission plugin → delegates to a preset with read_file → reads anything”). '
-      + 'The user must tick “File tools” or “MCP” for **your plugin** under Settings → Plugins → Permissions — and file tools additionally require you to declare `fs` (two conditions). '
-      + 'You may request them via `tools` / `mcpServerIds` in the overrides of `ctx.agent.run` / `ctx.agents.create` (MCP by id, referencing the servers the user configured and enabled), but the host still clips by those switches; what got clipped shows up in the plugin log. '
-      + 'Shell / code execution / skills / recursive delegation are **never** relaxed — declare the `shell` permission and use `ctx.host.runShell` instead; read files inside your own folder with `ctx.fs` (no grant needed there).',
+      + 'The user grants **your plugin** the Tool Management capability groups under Settings → Plugins → Permissions: Conversation & Plan, Files & Folders (also requires `fs`), Web Search, Code & Shell, Knowledge & Skills, Subagents, Agent Teams, Browser Automation, Browser Extras and MCP & Plugins; all are off by default. '
+      + 'You may request them via `tools` / `mcpServerIds` in the overrides of `ctx.agent.run` / `ctx.agents.create` (omit `tools` to receive the complete host-resolved capability set); the host still clips by capability domains, and clipped tools show up in plugin logs / `res.deniedTools`. '
+      + 'Code & Shell, subagents, Agent Teams and browser automation are high-risk domains requiring explicit user grants; read files inside your own folder with `ctx.fs` (no grant needed there).',
   },
   {
     qZh: '界面样式错乱 / 深色主题下白底白字',

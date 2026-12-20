@@ -15,11 +15,38 @@
 <template>
   <div class="plugin-perms">
     <div class="settings-group">
-      <h3 class="pp-h3">
-        <span>{{ zh ? '插件权限与额度' : 'Plugin permissions & budget' }}</span>
-        <!-- 说明只留一个问号：悬浮显示。原来那两段常驻文字占掉了半屏，而它的受众是第一次打开的人 -->
-        <i class="fa fa-question-circle pp-help" :title="helpText"></i>
-      </h3>
+      <div class="pp-topbar">
+        <h3 class="pp-h3">
+          <span>{{ zh ? '插件权限与额度' : 'Plugin permissions & budget' }}</span>
+          <!-- 说明只留一个问号：悬浮显示。原来那两段常驻文字占掉了半屏，而它的受众是第一次打开的人 -->
+          <i class="fa fa-question-circle pp-help" :title="helpText"></i>
+        </h3>
+        <div class="pp-topbar-actions">
+          <label class="pp-search">
+            <i class="fa fa-search"></i>
+            <input
+              v-model="search"
+              type="search"
+              :placeholder="zh ? '搜索插件 / 权限 / 状态' : 'Search plugins / permissions / status'"
+              :aria-label="zh ? '搜索插件' : 'Search plugins'"
+            />
+          </label>
+          <button
+            class="pp-filter"
+            :class="{ 'is-on': onlyEnabled }"
+            :aria-pressed="onlyEnabled"
+            :aria-label="zh ? '只显示当前已启用的插件' : 'Show enabled plugins only'"
+            :title="zh ? '只显示当前已启用的插件' : 'Show enabled plugins only'"
+            @click="onlyEnabled = !onlyEnabled"
+          >
+            <i class="fa fa-filter"></i>
+          </button>
+          <span class="pp-count">{{ (search.trim() || onlyEnabled) ? `${filteredRows.length} / ${rows.length}` : (zh ? `共 ${rows.length} 个插件` : `${rows.length} plugin(s)`) }}</span>
+          <button class="pp-refresh" :disabled="loading" :title="zh ? '刷新' : 'Refresh'" @click="reload">
+            <i class="fa fa-refresh" :class="{ 'fa-spin': loading }"></i>
+          </button>
+        </div>
+      </div>
 
       <div v-if="!supported" class="pp-empty">
         <i class="fa fa-plug"></i>
@@ -27,61 +54,57 @@
       </div>
 
       <template v-else>
-        <div class="pp-actions">
-          <div class="button small" style="margin:0px" :class="{ disabled: loading }" @click="reload">
-            <i class="fa fa-refresh"></i> {{ zh ? '刷新' : 'Refresh' }}
-          </div>
-          <span class="pp-count">{{ zh ? `共 ${rows.length} 个插件` : `${rows.length} plugin(s)` }}</span>
-        </div>
-
         <div v-if="!rows.length" class="pp-empty">
           <i class="fa fa-cube"></i> {{ zh ? '还没有已装的插件。' : 'No plugins installed yet.' }}
         </div>
 
-        <div v-else class="pp-table-wrap">
-          <table class="pp-table">
-            <thead>
-              <tr>
-                <th>{{ zh ? '插件' : 'Plugin' }}</th>
-                <th>{{ zh ? '声明权限' : 'Declared' }}</th>
-                <th class="pp-th-icon" :title="zh ? '是否允许它调智能体（点击图标切换：每次询问 / 已允许 / 已拒绝）' : 'May it run agents (click the icon to cycle: ask / allow / deny)'">
-                  <i class="fa fa-paper-plane"></i>
-                </th>
-                <th class="pp-th-icon" :title="zh ? '额度：并发 × 每小时（可改，改完点保存）· 本小时已用' : 'Budget: concurrency × per hour (editable, then save) · used this hour'">
-                  <i class="fa fa-tachometer"></i>
-                  <span class="pp-th-text">{{ zh ? '额度' : 'Budget' }}</span>
-                </th>
-                <th class="pp-th-icon" :title="zh ? '放宽被委派智能体的工具：文件 / MCP（需插件自己声明 fs；命令、代码、技能、递归委派不可放宽）' : 'Relax the delegated agent’s tools: files / MCP (needs the plugin to declare fs; shell, code, skills and recursion can never be relaxed)'">
-                  <i class="fa fa-unlock-alt"></i>
-                </th>
-                <th class="pp-th-icon" :title="zh ? '工作目录：被委派的智能体在哪个目录里工作。相对路径按它解析，它同时是读写围栏 —— 所以只能从你授权过的「可写」文件夹里选（默认 = 知识库根）' : 'Working directory for the delegated agent. Relative paths resolve against it and it fences reads/writes, so you can only pick one of the folders you granted as writable (default = knowledge-base root)'">
-                  <i class="fa fa-folder-open-o"></i>
-                </th>
-                <th class="pp-th-icon" :title="zh ? '工具审批：声明了 fs / shell 的插件，其工具默认要你确认（点击图标切换）' : 'Tool approval: plugins declaring fs / shell ask by default (click the icon to cycle)'">
-                  <i class="fa fa-shield"></i>
-                </th>
-                <th class="pp-th-icon" :title="zh ? '保存 / 放弃（改了额度或开关才会出现）' : 'Save / discard (appears once you change a budget or switch)'">
-                  <i class="fa fa-floppy-o"></i>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in rows" :key="row.pluginId" :class="{ 'pp-row-off': !row.agentRunDeclared, 'pp-row-dirty': isDirty(row) }">
-                <td class="pp-plugin" :title="`${row.name} · ${row.pluginId} · ${row.status}`">
-                  <span class="pp-name">
-                    {{ row.name }}
-                  </span>
-                  <span v-if="row.customized" class="pp-badge pp-badge-custom" :title="zh ? '这一行的额度 / 开关被你改过' : 'You changed this row’s budget or switches'">{{ zh ? '已自定义' : 'custom' }}</span>
-                  <span class="pp-id">{{ row.pluginId }} · {{ row.status }}</span>
-                </td>
+        <div v-else-if="!filteredRows.length" class="pp-empty">
+          <i class="fa fa-search"></i> {{ zh ? '没有匹配的插件。' : 'No matching plugins.' }}
+        </div>
 
-                <td class="pp-perms" :title="row.permissions.length ? row.permissions.join(zh ? '、' : ', ') : (zh ? '未声明任何权限' : 'no permissions declared')">
+        <div v-else class="pp-cards">
+          <section
+            v-for="row in filteredRows"
+            :key="row.pluginId"
+            class="pp-card"
+            :class="{ 'pp-row-off': !row.agentRunDeclared, 'pp-row-dirty': isDirty(row) }"
+          >
+            <header class="pp-card-head">
+              <div class="pp-card-title" :title="`${row.name} · ${row.pluginId} · ${row.status}`">
+                <span class="pp-name">{{ row.name }}</span>
+                <span v-if="row.customized" class="pp-badge pp-badge-custom" :title="zh ? '这一行的额度 / 开关被你改过' : 'You changed this row’s budget or switches'">{{ zh ? '已自定义' : 'custom' }}</span>
+              </div>
+              <div class="pp-card-side">
+                <div class="pp-perms" :title="row.permissions.length ? row.permissions.join(zh ? '、' : ', ') : (zh ? '未声明任何权限' : 'no permissions declared')">
+                  <i class="fa fa-key pp-perms-label" :title="zh ? '声明权限' : 'Declared permissions'"></i>
                   <span v-if="!row.permissions.length" class="pp-none">{{ zh ? '无' : 'none' }}</span>
                   <span v-for="p in row.permissions" :key="p" class="pp-badge" :class="{ 'pp-badge-key': p === 'agent.run' }">{{ p }}</span>
-                </td>
+                </div>
+                <div class="pp-card-ops">
+                  <template v-if="isDirty(row)">
+                    <button class="pp-op pp-op-primary" :disabled="busy === row.pluginId" :title="zh ? '保存并确认' : 'Save and confirm'" @click="onSave(row)">
+                      <i class="fa fa-check"></i>
+                    </button>
+                    <button class="pp-op" :disabled="busy === row.pluginId" :title="zh ? '放弃这次修改' : 'Discard these changes'" @click="discard(row)">
+                      <i class="fa fa-times"></i>
+                    </button>
+                  </template>
+                  <button
+                    v-else-if="row.customized"
+                    class="pp-op"
+                    :title="zh ? '撤销自定义，回到默认（并发 1 / 每小时 20、能力域全关）' : 'Reset to defaults (1 concurrent / 20 per hour, all capability domains off)'"
+                    @click="onResetConfig(row)"
+                  >
+                    <i class="fa fa-undo"></i>
+                  </button>
+                </div>
+              </div>
+            </header>
 
-                <!-- 委派同意：图标即状态（问号 / 绿勾 / 红禁），点击循环切换，标题说明当前与下一步 -->
-                <td class="pp-center">
+            <div class="pp-card-grid">
+              <div class="pp-field pp-field-delegation">
+                <span class="pp-label" :title="zh ? '委派智能体' : 'Delegation'">{{ zh ? '委派' : 'Delegate' }}</span>
+                <div class="pp-control-line">
                   <button
                     class="pp-state"
                     :class="stateClass(row.consent)"
@@ -91,10 +114,12 @@
                   >
                     <i class="fa" :class="stateIcon(row.consent)"></i>
                   </button>
-                </td>
+                </div>
+              </div>
 
-                <!-- 额度：并发 × 每小时 · 本小时已用（一行放下，全部有 title） -->
-                <td class="pp-budget">
+              <div class="pp-field pp-field-budget">
+                <span class="pp-label" :title="zh ? '额度 / 本小时用量' : 'Budget / used this hour'">{{ zh ? '额度' : 'Budget' }}</span>
+                <div class="pp-control-line">
                   <input
                     class="pp-num"
                     type="number"
@@ -131,48 +156,28 @@
                     :title="zh ? '重置用量（撞上限时不必干等窗口滑过）' : 'Reset usage (no need to wait out the window)'"
                     @click="onResetUsage(row)"
                   ></i>
-                </td>
+                </div>
+              </div>
 
-                <!-- 放宽开关：图标即开关，标题说明条件（fs 权限 / 只放行你配置并启用的 MCP） -->
-                <td class="pp-relax">
-                  <button
-                    class="pp-toggle"
-                    :class="[{ 'is-on': draftOf(row).relaxFs }, { 'is-off': !canRelaxFs(row) }]"
-                    :disabled="!canRelaxFs(row) || busy === row.pluginId"
-                    :title="fsTitle(row)"
-                    @click="edit(row, { relaxFs: !draftOf(row).relaxFs })"
-                  >
-                    <i class="fa fa-file-text-o"></i>
-                  </button>
-                  <button
-                    class="pp-toggle"
-                    :class="[{ 'is-on': draftOf(row).relaxMcp }, { 'is-off': !row.agentRunDeclared }]"
-                    :disabled="!row.agentRunDeclared || busy === row.pluginId"
-                    :title="zh ? '允许被委派的智能体按 id 使用你在「MCP 服务」里配置并启用的服务' : 'Let the delegated agent use the MCP servers you configured and enabled, by id'"
-                    @click="edit(row, { relaxMcp: !draftOf(row).relaxMcp })"
-                  >
-                    <i class="fa fa-plug"></i>
-                  </button>
-                </td>
+              <div class="pp-field pp-field-work">
+                <span class="pp-label" :title="zh ? '工作目录' : 'Working directory'">{{ zh ? '目录' : 'Dir' }}</span>
+                <select
+                  class="pp-work-select"
+                  :disabled="busy === row.pluginId"
+                  :value="row.workRoot"
+                  :title="workRootTitle(row)"
+                  @change="onWorkRoot(row, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">{{ zh ? '默认（知识库根）' : 'Default (KB root)' }}</option>
+                  <option v-for="opt in workRootChoices(row)" :key="opt" :value="opt" :title="opt">
+                    {{ opt === row.workRoot && !row.workRootOptions.includes(opt) ? '⚠ ' : '' }}{{ baseName(opt) }}
+                  </option>
+                </select>
+              </div>
 
-                <!-- 工作目录：只能从"用户授权过的可写文件夹"里选 —— 它同时是 agent 的读写围栏 -->
-                <td class="pp-work">
-                  <select
-                    class="pp-work-select"
-                    :disabled="busy === row.pluginId"
-                    :value="row.workRoot"
-                    :title="workRootTitle(row)"
-                    @change="onWorkRoot(row, ($event.target as HTMLSelectElement).value)"
-                  >
-                    <option value="">{{ zh ? '默认（知识库根）' : 'Default (KB root)' }}</option>
-                    <option v-for="opt in workRootChoices(row)" :key="opt" :value="opt" :title="opt">
-                      {{ opt === row.workRoot && !row.workRootOptions.includes(opt) ? '⚠ ' : '' }}{{ baseName(opt) }}
-                    </option>
-                  </select>
-                </td>
-
-                <!-- 工具审批：图标即状态，点击循环切换；标题列出会被问的工具 -->
-                <td class="pp-center">
+              <div class="pp-field pp-field-approval">
+                <span class="pp-label" :title="zh ? '工具审批' : 'Tool approval'">{{ zh ? '审批' : 'Approval' }}</span>
+                <div class="pp-control-line">
                   <button
                     class="pp-state"
                     :class="stateClass(row.toolApproval)"
@@ -182,24 +187,34 @@
                   >
                     <i class="fa" :class="stateIcon(row.toolApproval)"></i>
                   </button>
-                </td>
+                </div>
+              </div>
+            </div>
 
-                <!-- 保存 / 放弃 / 撤销自定义：纯图标，一行，无多余留白 -->
-                <td class="pp-ops">
-                  <template v-if="isDirty(row)">
-                    <i class="fa fa-check pp-icon-link is-save" :title="zh ? '保存并确认' : 'Save and confirm'" @click="onSave(row)"></i>
-                    <i class="fa fa-times pp-icon-link" :title="zh ? '放弃这次修改' : 'Discard these changes'" @click="discard(row)"></i>
-                  </template>
-                  <i
-                    v-else-if="row.customized"
-                    class="fa fa-undo pp-icon-link"
-                    :title="zh ? '撤销自定义，回到默认（并发 1 / 每小时 20、放宽全关）' : 'Reset to defaults (1 concurrent / 20 per hour, all relaxations off)'"
-                    @click="onResetConfig(row)"
-                  ></i>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+            <div class="pp-cap-block">
+              <div class="pp-cap-head">
+                <span class="pp-label">{{ zh ? '智能体能力域' : 'Agent capability domains' }}</span>
+                <span class="pp-field-note">{{ zh ? '默认全部关闭' : 'All off by default' }}</span>
+              </div>
+              <div class="pp-cap-grid">
+                <button
+                  v-for="cap in capabilityDomains"
+                  :key="cap.key"
+                  class="pp-cap-btn"
+                  :class="{
+                    'is-on': capabilityOn(row, cap.key),
+                    'is-off': !canRelaxDomain(row, cap.key),
+                    'is-danger': cap.danger,
+                  }"
+                  :disabled="!canRelaxDomain(row, cap.key) || busy === row.pluginId"
+                  :title="cap.title"
+                  @click="toggleCapability(row, cap.key)"
+                >
+                  <i class="fa" :class="cap.icon"></i><span>{{ cap.label }}</span>
+                </button>
+              </div>
+            </div>
+          </section>
         </div>
       </template>
     </div>
@@ -210,6 +225,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { usestore } from '@/store'
+import { TOOL_GROUPS } from '@/lib/agent/toolGroups'
 import {
   collectPluginAgentOverview,
   pluginAgentSupported,
@@ -236,20 +252,36 @@ const helpText = computed(() =>
       + '额度＝并发 × 每小时（默认 1 / 20，上限 200 / 200；每小时填 0 或点 ∞ = 无限），旁边是本小时已用，点 ↻ 重置。'
       + '工作目录（文件夹图标）＝被委派智能体在哪个目录里工作：相对路径按它解析、写入也围在它里面，'
       + '所以只能从你授权过的「可写」文件夹里选（默认 = 知识库根；⚠ 它不是沙箱，命令仍能离开该目录）。'
-      + '两个放宽开关（文件 / MCP）默认关：文件还需插件自己声明 fs；MCP 只含你在「MCP 服务」里配置并启用的服务；'
-      + '命令执行 / 代码执行 / 技能 / 递归委派不可放宽。'
+      + '智能体能力域直接沿用「工具管理」页的分类：对话与计划、文件与目录、联网搜索、代码与命令、知识与技能、子代理、Agent Teams、浏览器自动化、浏览器扩展工具、MCP 与插件；全部默认关闭。'
+      + '文件与目录还需插件自己声明 fs；联网搜索 / 浏览器只调用已配置的服务，MCP 只含你已在「MCP 服务」里配置并启用的服务。'
+      + '代码与命令、子代理、Agent Teams、浏览器自动化属于高风险能力，只对可信插件开启。'
       + '额度与开关都落在主进程、写入前要确认，卸载插件会一并清掉。'
     : 'This page is what you grant — the permissions themselves come from each plugin manifest and cannot be changed here. '
       + 'Tri-state icons: ? asks, ✓ allowed, ⛔ denied — click to cycle (tool approval only concerns plugins declaring fs / shell; they ask by default). '
       + 'Budget = concurrency × per hour (default 1 / 20, ceilings 200 / 200; 0 or ∞ per hour = unlimited) with this hour’s usage beside it; click ↻ to reset. '
       + 'Working directory (folder icon) = where the delegated agent runs: relative paths resolve against it and writes stay inside it, so it can only be one of the folders you granted as writable (default = KB root; ⚠ not a sandbox — commands can still leave it). '
-      + 'The two relaxation toggles (file / MCP) are off by default: file also requires the plugin to declare fs; MCP only covers servers you configured and enabled; '
-      + 'shell / code execution / skills / recursive delegation can never be relaxed. '
+      + 'Agent capability domains reuse the Tool Management groups: Conversation & Plan, Files & Folders, Web Search, Code & Shell, Knowledge & Skills, Subagents, Agent Teams, Browser Automation, Browser Extras and MCP & Plugins. All are off by default. '
+      + 'Files & Folders also requires the plugin to declare fs; Web Search / Browser only use configured services; MCP only covers servers you configured and enabled. '
+      + 'Code & Shell, subagents, Agent Teams and browser automation are high-risk and should only be enabled for trusted plugins. '
       + 'Budgets and switches live in the main process, every write asks for confirmation, and uninstalling a plugin clears them.',
 )
 const supported = computed(() => pluginAgentSupported())
 
 const rows = ref<PluginAgentOverviewRow[]>([])
+const search = ref('')
+const onlyEnabled = ref(false)
+const filteredRows = computed(() => {
+  const base = onlyEnabled.value ? rows.value.filter((row) => row.status === 'active') : rows.value
+  const q = search.value.trim().toLowerCase()
+  if (!q) return base
+  return base.filter((row) => [
+    row.name,
+    row.pluginId,
+    row.status,
+    ...row.permissions,
+    row.agentRunDeclared ? 'agent.run' : '',
+  ].some((v) => String(v || '').toLowerCase().includes(q)))
+})
 const loading = ref(false)
 /** 正在写盘的那一行（按钮禁用，防连点） */
 const busy = ref('')
@@ -257,8 +289,16 @@ const busy = ref('')
 interface Draft {
   concurrency: number
   callsPerHour: number
-  relaxFs: boolean
-  relaxMcp: boolean
+  relaxInteraction: boolean
+  relaxFiles: boolean
+  relaxWeb: boolean
+  relaxCode: boolean
+  relaxKnowledge: boolean
+  relaxSubagent: boolean
+  relaxTeam: boolean
+  relaxBrowser: boolean
+  relaxBrowserExtra: boolean
+  relaxIntegration: boolean
 }
 /** 只存被改动过的行；其余行直接读服务端值（避免"界面值"与"生效值"两套真相） */
 const drafts = ref<Record<string, Draft>>({})
@@ -267,8 +307,16 @@ const draftOf = (row: PluginAgentOverviewRow): Draft =>
   drafts.value[row.pluginId] ?? {
     concurrency: row.limits.concurrency,
     callsPerHour: row.limits.callsPerHour,
-    relaxFs: row.relax.fs,
-    relaxMcp: row.relax.mcp,
+    relaxInteraction: row.relax.interaction,
+    relaxFiles: row.relax.files,
+    relaxWeb: row.relax.web,
+    relaxCode: row.relax.code,
+    relaxKnowledge: row.relax.knowledge,
+    relaxSubagent: row.relax.subagent,
+    relaxTeam: row.relax.team,
+    relaxBrowser: row.relax.browser,
+    relaxBrowserExtra: row.relax.browserExtra,
+    relaxIntegration: row.relax.integration,
   }
 
 const isDirty = (row: PluginAgentOverviewRow): boolean => {
@@ -276,19 +324,71 @@ const isDirty = (row: PluginAgentOverviewRow): boolean => {
   return (
     d.concurrency !== row.limits.concurrency ||
     d.callsPerHour !== row.limits.callsPerHour ||
-    d.relaxFs !== row.relax.fs ||
-    d.relaxMcp !== row.relax.mcp
+    d.relaxInteraction !== row.relax.interaction ||
+    d.relaxFiles !== row.relax.files ||
+    d.relaxWeb !== row.relax.web ||
+    d.relaxCode !== row.relax.code ||
+    d.relaxKnowledge !== row.relax.knowledge ||
+    d.relaxSubagent !== row.relax.subagent
+    || d.relaxTeam !== row.relax.team
+    || d.relaxBrowser !== row.relax.browser
+    || d.relaxBrowserExtra !== row.relax.browserExtra
+    || d.relaxIntegration !== row.relax.integration
   )
 }
 
-const canRelaxFs = (row: PluginAgentOverviewRow): boolean => row.agentRunDeclared && row.permissions.includes('fs')
+type RelaxDraftKey = 'relaxInteraction' | 'relaxFiles' | 'relaxWeb' | 'relaxCode' | 'relaxKnowledge' | 'relaxSubagent' | 'relaxTeam' | 'relaxBrowser' | 'relaxBrowserExtra' | 'relaxIntegration'
+const GROUP_DRAFT: Record<string, RelaxDraftKey> = {
+  interaction: 'relaxInteraction',
+  files: 'relaxFiles',
+  web: 'relaxWeb',
+  code: 'relaxCode',
+  knowledge: 'relaxKnowledge',
+  subagent: 'relaxSubagent',
+  team: 'relaxTeam',
+  browser: 'relaxBrowser',
+  'browser-extra': 'relaxBrowserExtra',
+  integration: 'relaxIntegration',
+}
+const DOMAIN_TITLES: Record<string, { zh: string; en: string }> = {
+  interaction: { zh: '允许智能体提问、更新计划 / 待办、报告运行状态等对话与计划工具', en: 'Allow ask-user, plans, todos, run status and related Conversation & Plan tools' },
+  files: { zh: '读取 / 搜索 / 写入被授权的工作区文件（需插件声明 fs）', en: 'Read, search and write granted workspace files (plugin must declare fs)' },
+  web: { zh: '允许联网搜索与网页抓取', en: 'Allow web search and fetch' },
+  code: { zh: '允许 shell 命令和 run_code（工具管理中的「代码与命令」域）；高风险', en: 'Allow shell and run_code (the Code & Shell tool group); high risk' },
+  knowledge: { zh: '允许知识库检索与 AI-KM 技能', en: 'Allow knowledge-base search and AI-KM skills' },
+  subagent: { zh: '允许子代理及其任务管理工具；高风险', en: 'Allow subagents and their job tools; high risk' },
+  team: { zh: '允许 Agent Teams 协作工具；高风险', en: 'Allow Agent Teams collaboration tools; high risk' },
+  browser: { zh: '允许浏览器自动化基础操作；高风险', en: 'Allow browser automation basics; high risk' },
+  'browser-extra': { zh: '允许浏览器扩展操作（标签页、下载、eval 等）；高风险', en: 'Allow browser extras (tabs, downloads, eval, etc.); high risk' },
+  integration: { zh: '允许 MCP 工具和插件集成能力', en: 'Allow MCP tools and plugin integration' },
+}
+const capabilityDomains = computed(() => TOOL_GROUPS
+  .filter((group) => !!GROUP_DRAFT[group.id])
+  .map((group) => ({
+    key: group.id,
+    draft: GROUP_DRAFT[group.id],
+    icon: group.icon,
+    label: zh.value ? group.labelZh : group.labelEn,
+    title: (zh.value ? DOMAIN_TITLES[group.id]?.zh : DOMAIN_TITLES[group.id]?.en) || (zh.value ? group.labelZh : group.labelEn),
+    danger: ['code', 'subagent', 'team', 'browser', 'browser-extra'].includes(group.id),
+  })))
 
-const fsTitle = (row: PluginAgentOverviewRow): string => {
-  if (!row.agentRunDeclared) return zh.value ? '插件未声明 agent.run，委派不可用' : 'The plugin does not declare agent.run'
-  if (!row.permissions.includes('fs')) return zh.value ? '插件没有声明 fs 权限，不能放宽文件工具（要放宽得先让它声明 fs）' : 'The plugin does not declare fs, so file tools cannot be relaxed'
-  return zh.value
-    ? '允许被委派的智能体读写文件。这是双条件：这里勾上，且插件自己声明了 fs 权限。'
-    : 'Let the delegated agent read/write files. Two conditions: this box, plus the plugin declaring fs.'
+const canRelaxDomain = (row: PluginAgentOverviewRow, key: string): boolean => {
+  if (!row.agentRunDeclared) return false
+  if (key === 'files') return row.permissions.includes('fs')
+  return true
+}
+
+const capabilityOn = (row: PluginAgentOverviewRow, key: string): boolean => {
+  const cap = capabilityDomains.value.find((x) => x.key === key)
+  return !!cap && draftOf(row)[cap.draft]
+}
+
+const toggleCapability = (row: PluginAgentOverviewRow, key: string) => {
+  if (!canRelaxDomain(row, key)) return
+  const cap = capabilityDomains.value.find((x) => x.key === key)
+  if (!cap) return
+  edit(row, { [cap.draft]: !draftOf(row)[cap.draft] } as Partial<Draft>)
 }
 
 const edit = (row: PluginAgentOverviewRow, patch: Partial<Draft>) => {
@@ -324,16 +424,46 @@ const onSave = async (row: PluginAgentOverviewRow) => {
       return Number.isFinite(n) && n >= 0 ? Math.min(200, n) : 20
     })(),
   }
-  const relax = { fs: d.relaxFs, mcp: d.relaxMcp }
+  const relax = {
+    interaction: d.relaxInteraction,
+    files: d.relaxFiles,
+    web: d.relaxWeb,
+    code: d.relaxCode,
+    knowledge: d.relaxKnowledge,
+    subagent: d.relaxSubagent,
+    team: d.relaxTeam,
+    browser: d.relaxBrowser,
+    browserExtra: d.relaxBrowserExtra,
+    integration: d.relaxIntegration,
+  }
+  const relaxLabels = {
+    interaction: zh.value ? '对话与计划' : 'Conversation & Plan',
+    files: zh.value ? '文件与目录' : 'Files & Folders',
+    web: zh.value ? '联网搜索' : 'Web Search',
+    code: zh.value ? '代码与命令' : 'Code & Shell',
+    knowledge: zh.value ? '知识与技能' : 'Knowledge & Skills',
+    subagent: zh.value ? '子代理' : 'Subagents',
+    team: 'Agent Teams',
+    browser: zh.value ? '浏览器自动化' : 'Browser Automation',
+    browserExtra: zh.value ? '浏览器扩展工具' : 'Browser Extras',
+    integration: zh.value ? 'MCP 与插件' : 'MCP & Plugins',
+  }
+  const enabledDomains = (Object.keys(relax) as Array<keyof typeof relax>)
+    .filter((k) => relax[k])
+    .map((k) => relaxLabels[k])
+  const relaxSummary = enabledDomains.length
+    ? enabledDomains.join(zh.value ? '、' : ', ')
+    : (zh.value ? '全部关闭' : 'all off')
   const perHourText = limits.callsPerHour === 0 ? (zh.value ? '无限' : 'unlimited') : `${limits.callsPerHour}`
   try {
     await ElMessageBox.confirm(
       zh.value
-        ? `修改「${row.name}」的委派额度与放宽设置？\n副本：并发 ${limits.concurrency}、每小时 ${perHourText}`
-          + `\n放宽：文件工具 ${relax.fs ? '开' : '关'}、MCP ${relax.mcp ? '开' : '关'}`
-          + (relax.fs || relax.mcp ? '\n\n注意：放宽后，被委派的智能体会拿到对应工具。' : '')
-        : `Update delegation limits for “${row.name}”?\nConcurrency ${limits.concurrency}, ${perHourText}/hour`
-          + `\nRelaxation: file tools ${relax.fs ? 'on' : 'off'}, MCP ${relax.mcp ? 'on' : 'off'}`,
+        ? `修改「${row.name}」的委派额度与能力域？\n副本：并发 ${limits.concurrency}、每小时 ${perHourText}`
+          + `\n授权能力域：${relaxSummary}`
+          + (enabledDomains.length ? '\n\n注意：开启后，被委派的智能体会拿到对应工具；代码与命令、子代理、Agent Teams、浏览器自动化属于高风险能力。' : '')
+        : `Update delegation limits and capabilities for “${row.name}”?\nConcurrency ${limits.concurrency}, ${perHourText}/hour`
+          + `\nCapability domains: ${relaxSummary}`
+          + (enabledDomains.length ? '\n\nEnabled domains give the delegated agent the corresponding tools. Code & Shell, subagents, Agent Teams and browser automation are high risk.' : ''),
       zh.value ? '插件权限' : 'Plugin permissions',
       { type: 'warning', confirmButtonText: zh.value ? '确定' : 'OK', cancelButtonText: zh.value ? '取消' : 'Cancel' },
     )
@@ -358,8 +488,8 @@ const onResetConfig = async (row: PluginAgentOverviewRow) => {
   try {
     await ElMessageBox.confirm(
       zh.value
-        ? `把「${row.name}」的委派设置恢复成默认？\n并发 1、每小时 20 次、放宽全部关闭。`
-        : `Reset “${row.name}” to defaults?\n1 concurrent, 20/hour, all relaxation off.`,
+        ? `把「${row.name}」的委派设置恢复成默认？\n并发 1、每小时 20 次、能力域全部关闭。`
+        : `Reset “${row.name}” to defaults?\n1 concurrent, 20/hour, all capability domains off.`,
       zh.value ? '插件权限' : 'Plugin permissions',
       { type: 'warning', confirmButtonText: zh.value ? '确定' : 'OK', cancelButtonText: zh.value ? '取消' : 'Cancel' },
     )
@@ -609,6 +739,121 @@ const onResetUsage = async (row: PluginAgentOverviewRow) => {
   justify-content: space-between;
   gap: 8px;
 }
+.pp-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--borderColor);
+}
+.pp-topbar .pp-h3 {
+  flex: 1 1 220px;
+  min-width: 0;
+  margin: 0;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.pp-topbar-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: nowrap;
+  margin-left: auto;
+}
+.pp-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 7px;
+  box-sizing: border-box;
+  border: 1px solid var(--borderColor);
+  border-radius: 5px;
+  background-color: var(--backgroundColor);
+  color: var(--fontColor);
+  cursor: text;
+}
+.pp-search:focus-within {
+  border-color: var(--fontActiveColor);
+}
+.pp-search i {
+  font-size: 11px;
+  opacity: 0.5;
+  flex: 0 0 auto;
+}
+.pp-search input {
+  width: 170px;
+  min-width: 0;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--fontColor);
+  font-size: 11px;
+}
+.pp-search input::placeholder {
+  color: var(--fontColor);
+  opacity: 0.4;
+}
+.pp-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 auto;
+  border: 1px solid var(--borderColor);
+  border-radius: 5px;
+  background-color: var(--backgroundColor);
+  color: var(--fontColor);
+  font-size: 11px;
+  cursor: pointer;
+}
+.pp-filter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 auto;
+  border: 1px solid var(--borderColor);
+  border-radius: 5px;
+  background-color: var(--backgroundColor);
+  color: var(--fontColor);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  opacity: 0.68;
+}
+.pp-filter:hover {
+  opacity: 1;
+  background-color: var(--menuActiveColor);
+}
+.pp-filter.is-on {
+  opacity: 1;
+  border-color: var(--fontActiveColor);
+  color: var(--fontActiveColor);
+  background-color: var(--menuActiveColor);
+  font-weight: 600;
+}
+.pp-refresh:hover:not(:disabled) {
+  background-color: var(--menuActiveColor);
+  color: var(--fontActiveColor);
+}
+.pp-refresh:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 .pp-help {
   cursor: help;
   opacity: 0.55;
@@ -629,6 +874,7 @@ const onResetUsage = async (row: PluginAgentOverviewRow) => {
 .pp-count {
   font-size: 11px;
   opacity: 0.6;
+  white-space: nowrap;
 }
 .pp-empty {
   padding: 14px;
@@ -927,5 +1173,259 @@ const onResetUsage = async (row: PluginAgentOverviewRow) => {
   white-space: nowrap;
   text-align: right;
   padding-left: 2px;
+}
+
+/* ====== 响应式卡片（窄窗口不再依赖横向滚动看后面的列） ====== */
+.pp-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(390px, 100%), 1fr));
+  align-items: start;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.pp-card {
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 6px 8px 7px;
+  border: 1px solid var(--borderColor);
+  border-radius: 7px;
+  background-color: var(--menuColor);
+}
+.pp-card.pp-row-off {
+  opacity: 0.58;
+}
+.pp-card.pp-row-dirty {
+  border-color: var(--fontActiveColor);
+  box-shadow: inset 3px 0 0 var(--fontActiveColor);
+}
+.pp-card-head {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+.pp-card-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 7px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.pp-card-title .pp-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pp-card-title .pp-id {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pp-card-ops {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.pp-card-side {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-left: auto;
+}
+.pp-op {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 23px;
+  height: 23px;
+  padding: 0;
+  border: 1px solid var(--borderColor);
+  border-radius: 4px;
+  background-color: var(--backgroundColor);
+  color: var(--fontColor);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pp-op:hover:not(:disabled) {
+  background-color: var(--menuActiveColor);
+}
+.pp-op:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.pp-op-primary {
+  border-color: var(--fontActiveColor);
+  color: var(--fontActiveColor);
+}
+.pp-card .pp-perms {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  max-width: none;
+  margin: 0;
+  white-space: normal;
+  overflow: visible;
+}
+.pp-perms-label {
+  font-size: 10px;
+  opacity: 0.45;
+  padding: 0 1px;
+}
+.pp-card-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 4px;
+}
+.pp-field {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.pp-field-delegation {
+  order: 1;
+  flex: 0 0 auto;
+}
+.pp-field-budget {
+  order: 3;
+  flex: 1 1 190px;
+  min-width: 0;
+}
+.pp-field-work {
+  order: 4;
+  flex: 1 1 160px;
+}
+.pp-field-approval {
+  order: 2;
+  flex: 0 0 auto;
+}
+.pp-label {
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.7;
+  white-space: nowrap;
+}
+.pp-control-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 2px;
+  min-width: 0;
+}
+.pp-field-note {
+  font-size: 9px;
+  line-height: 1.4;
+  opacity: 0.58;
+}
+.pp-field-budget .pp-num {
+  width: 32px;
+  padding: 0 2px;
+  font-size: 10px;
+}
+.pp-field-budget .pp-num-wide {
+  width: 40px;
+}
+.pp-field-budget .pp-inf {
+  width: 18px;
+  height: 18px;
+  margin-left: 0;
+  font-size: 11px;
+}
+.pp-field-budget .pp-sep {
+  margin: 0 1px;
+}
+.pp-field-budget .pp-usage {
+  margin-left: 2px;
+  font-size: 10px;
+}
+.pp-field-budget .pp-icon-link {
+  font-size: 11px;
+  padding: 0 1px;
+}
+.pp-card .pp-work-select {
+  width: auto;
+  min-width: 90px;
+  flex: 1 1 110px;
+  max-width: none;
+  height: 22px;
+}
+.pp-cap-block {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid var(--borderColor);
+}
+.pp-cap-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin-bottom: 3px;
+}
+.pp-cap-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.pp-cap-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 21px;
+  padding: 0 6px;
+  border: 1px solid var(--borderColor);
+  border-radius: 14px;
+  background-color: var(--backgroundColor);
+  color: var(--fontColor);
+  font-size: 10px;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0.52;
+}
+.pp-cap-btn:hover:not(:disabled) {
+  opacity: 0.9;
+  background-color: var(--menuActiveColor);
+}
+.pp-cap-btn.is-on {
+  opacity: 1;
+  border-color: var(--fontActiveColor);
+  color: var(--fontActiveColor);
+  background-color: var(--menuActiveColor);
+  font-weight: 600;
+}
+.pp-cap-btn.is-on.is-danger {
+  border-color: #d97706;
+  color: #d97706;
+}
+.pp-cap-btn.is-off {
+  opacity: 0.25;
+  cursor: not-allowed;
+}
+.pp-cap-btn:disabled {
+  cursor: not-allowed;
+}
+@media (max-width: 760px) {
+  .pp-card {
+    padding: 7px 9px;
+  }
+  .pp-search input {
+    width: 120px;
+  }
+}
+@media (max-width: 500px) {
+  .pp-card-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

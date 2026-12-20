@@ -209,6 +209,9 @@
              （来源回报了缓存命中时带缓存命中比例）→ 上下文占用环。
              模型选择已移到输入区左下角（与模式等左侧控件同一行、同一套样式）。 -->
         <div v-if="!isEmptyChat" class="chat-header-stats">
+          <span v-if="chatStatsSummaryTitle" class="chat-stat chat-stats-summary" :title="chatStatsSummaryTitle">
+            <i class="fas fa-chart-line"></i>
+          </span>
           <span v-if="agentProgressLabel" class="chat-stat chat-stat-progress" :title="agentProgressTitle">
             <i class="fas fa-sync-alt"></i>{{ agentProgressLabel }}
           </span>
@@ -808,7 +811,30 @@
                   <span class="deliverable-name">{{ deliverableName(file.path) }}</span>
                   <span class="deliverable-desc">{{ file.description || deliverableTypeLabel(file.path) }}</span>
                 </span>
-                <i class="fa fa-external-link deliverable-open"></i>
+                <span class="deliverable-actions">
+                  <span
+                    v-if="deliverableCanOpenInDock(file)"
+                    class="deliverable-action"
+                    :title="store.locales == 'zh' ? '在右侧面板打开' : 'Open in side panel'"
+                    @click.stop="openDeliverableInDock(file)"
+                  >
+                    <i class="fa fa-columns"></i>
+                  </span>
+                  <span
+                    class="deliverable-action"
+                    :title="store.locales == 'zh' ? '打开所在位置' : 'Reveal in folder'"
+                    @click.stop="revealDeliverableFile(file)"
+                  >
+                    <i class="fa fa-folder-open-o"></i>
+                  </span>
+                  <span
+                    class="deliverable-action"
+                    :title="store.locales == 'zh' ? '选择用什么软件打开' : 'Open with…'"
+                    @click.stop="openDeliverableWithDialog(file)"
+                  >
+                    <i class="fa fa-external-link"></i>
+                  </span>
+                </span>
               </div>
             </div>
           </div>
@@ -6245,6 +6271,60 @@ const openDeliverableFile = (file: { path: string }) => {
   openToolWrittenFile(String(file?.path || ''))
 }
 
+const revealDeliverableFile = async (file: { path: string }) => {
+  const path = toAbsoluteToolPath(String(file?.path || ''))
+  if (!path) return
+  const ok = await getPlatform().shell.revealInFolder(path)
+  if (!ok) {
+    ElMessage.warning(store.locales == 'zh' ? '当前环境无法打开所在位置' : 'Cannot reveal this file in the current environment')
+  }
+}
+
+const openDeliverableWithDialog = async (file: { path: string }) => {
+  const path = toAbsoluteToolPath(String(file?.path || ''))
+  if (!path) return
+  const res = await getPlatform().shell.openWithDialog(path)
+  if (!res?.success && res?.error !== 'cancelled') {
+    ElMessage.warning(store.locales == 'zh'
+      ? `无法选择打开方式：${res?.error || '未知错误'}`
+      : `Cannot open with dialog: ${res?.error || 'unknown error'}`)
+  }
+}
+
+const DELIVERABLE_SYSTEM_OPEN_EXTS = [
+  '.exe', '.msi', '.dll', '.apk', '.dmg', '.deb', '.rpm', '.iso', '.appimage',
+  '.run', '.bin', '.flatpak', '.snap', '.zip', '.rar', '.7z', '.tar', '.gz',
+  '.tgz', '.bz2', '.xz', '.zst',
+]
+
+/** 右侧面板只接收可由 AI-KM 文件视图渲染的文件；.kb / .task / 系统打开类隐藏按钮。 */
+const deliverableCanOpenInDock = (file: { path: string }): boolean => {
+  const path = toAbsoluteToolPath(String(file?.path || ''))
+  if (!path) return false
+  const lower = path.toLowerCase()
+  if (lower.endsWith('.kb') || lower.endsWith('.task')) return false
+  const ext = lower.substring(lower.lastIndexOf('.'))
+  return !DELIVERABLE_SYSTEM_OPEN_EXTS.includes(ext)
+}
+
+const openDeliverableInDock = async (file: { path: string }) => {
+  const path = toAbsoluteToolPath(String(file?.path || ''))
+  if (!path) return
+  const name = deliverableName(path)
+  const dot = name.lastIndexOf('.')
+  const ext = dot >= 0 ? name.substring(dot).toLowerCase() : ''
+  const data = {
+    path,
+    label: name,
+    type: 'file',
+    extension: ext,
+  }
+  if (store.openSpecialFile(data)) return
+  if (!(await dockConfirmLeave())) return
+  dockState.value = setDockOpenState(openFileDockTab(dockState.value, path), true)
+  saveChats()
+}
+
 /** 根据 write_file 目标路径的扩展名推断代码语言（highlight.js） */
 const getWriteFileLang = (unit: any): string => {
   const ext = getWriteFilePath(unit).toLowerCase().split('.').pop() || ''
@@ -11618,6 +11698,24 @@ const contextUsageTooltip = computed(() => {
     : `Context usage: ${contextUsagePct.value}%\n~${used}${approx} / ${limit} tokens (${contextLimitSourceLabel.value})`
 })
 
+/** 窄头部折叠成单个图标时，把所有运行信息合并到 title 里。 */
+const chatStatsSummaryTitle = computed(() => {
+  const overview: string[] = []
+  if (agentProgressLabel.value) overview.push(agentProgressLabel.value)
+  if (chatUsageLabel.value) overview.push(chatUsageLabel.value)
+  if (chatSpeedLabel.value || prefillLive.value) overview.push(chatSpeedLabel.value || (store.locales === 'zh' ? '预填充中' : 'Prefilling'))
+  if (cacheHitLabel.value) overview.push(cacheHitLabel.value)
+  if (contextUsageVisible.value) overview.push((store.locales === 'zh' ? '上下文 ' : 'Context ') + contextUsagePct.value + '%')
+  const details = [
+    agentProgressTitle.value,
+    chatUsageTitle.value,
+    chatSpeedTitle.value,
+    cacheHitTitle.value,
+    contextUsageTooltip.value,
+  ].filter(Boolean)
+  return overview.length ? [overview.join(' · '), ...details].join('\n') : ''
+})
+
 const buildMultimodalMessages = (chat: Chat, context: string, images: Array<string | Uint8Array | ArrayBuffer>) => {
   // 历史由 chatCompact 统一构造：自动应用压缩水位（不改变可见消息）
   const historyMessages = chatHistoryForRequest(chat, true)
@@ -14634,7 +14732,8 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
   flex-shrink: 0;
   height: 100%;
   min-width: 0;
-  overflow: hidden;
+  /* 平时允许拖动热区伸出左侧 8px（位于原生 Office 视图之外）；仅开合动画期间裁切。 */
+  overflow: visible;
 }
 .chat-dock-wrap.narrow {
   /* 窄屏右侧栏是 fixed 整屏二级界面，wrapper 不占布局宽度 */
@@ -14645,6 +14744,10 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
 .dock-slide-enter-active,
 .dock-slide-leave-active {
   transition: width .22s cubic-bezier(.22, .61, .36, 1), opacity .18s ease;
+  overflow: hidden;
+}
+.chat-dock-wrap.dock-slide-enter-active,
+.chat-dock-wrap.dock-slide-leave-active {
   overflow: hidden;
 }
 .dock-slide-enter-from,
@@ -14659,6 +14762,8 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
   display: flex;
   align-items: center;
   flex-shrink: 0;
+  container-type: inline-size;
+  container-name: chat-header;
   box-sizing: border-box;
   /* 与侧栏工具栏 / 右侧栏标签条同一行高（--topbar-h） */
   height: var(--topbar-h);
@@ -14683,6 +14788,14 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
   align-items: center;
   gap: 10px;
   flex-shrink: 0;
+}
+/* 默认显示全部信息；只有头部宽度较窄时才折叠成单个统计图标（信息在 title 中）。 */
+.chat-header-stats > .chat-stats-summary { display: none; }
+@container chat-header (max-width: 500px) {
+  .chat-header-stats { gap: 0; }
+  .chat-header-stats > .chat-stat:not(.chat-stats-summary),
+  .chat-header-stats > .context-usage { display: none; }
+  .chat-header-stats > .chat-stats-summary { display: inline-flex; }
 }
 .chat-stat {
   flex-shrink: 0;
@@ -16224,8 +16337,18 @@ select {
   font-size: 10px; opacity: .6;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.deliverable-open { flex-shrink: 0; font-size: 11px; opacity: .55; }
-.deliverable-item:hover .deliverable-open { opacity: 1; color: var(--fontActiveColor); }
+.deliverable-actions { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.deliverable-action {
+  width: 22px; height: 22px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 4px;
+  font-size: 11px;
+  opacity: .55;
+  cursor: pointer;
+  transition: background .12s, opacity .12s;
+}
+.deliverable-item:hover .deliverable-action { opacity: 1; }
+.deliverable-action:hover { color: var(--fontActiveColor); background: color-mix(in srgb, var(--fontColor) 10%, transparent); }
 
 .pending-queue-panel {
   margin-bottom: 4px;

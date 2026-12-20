@@ -543,7 +543,18 @@ export interface PluginAgentOverviewRow {
   inFlight: number
   callsInWindow: number
   limits: PluginAgentLimits
-  relax: { fs: boolean; mcp: boolean }
+  relax: {
+    interaction: boolean
+    files: boolean
+    web: boolean
+    code: boolean
+    knowledge: boolean
+    subagent: boolean
+    team: boolean
+    browser: boolean
+    browserExtra: boolean
+    integration: boolean
+  }
   /** 被委派 agent 的**工作目录**（'' = 默认，即知识库根） */
   workRoot: string
   /** 可选的候选根 = 该插件的**可写文件夹**授权（用户亲手授权的那些） */
@@ -587,7 +598,18 @@ export async function collectPluginAgentOverview(): Promise<PluginAgentOverviewR
             return Number.isFinite(n) && n >= 0 ? n : 20
           })(),
         },
-        relax: { fs: row.relax?.fs === true, mcp: row.relax?.mcp === true },
+        relax: {
+          interaction: row.relax?.interaction === true,
+          files: row.relax?.files === true,
+          web: row.relax?.web === true,
+          code: row.relax?.code === true,
+          knowledge: row.relax?.knowledge === true,
+          subagent: row.relax?.subagent === true,
+          team: row.relax?.team === true,
+          browser: row.relax?.browser === true,
+          browserExtra: row.relax?.browserExtra === true,
+          integration: row.relax?.integration === true,
+        },
         workRoot: String(row.workRoot ?? ''),
         workRootOptions: Array.isArray(row.workRootOptions) ? row.workRootOptions.map((x: unknown) => String(x)) : [],
         customized: row.customized === true,
@@ -603,7 +625,23 @@ export async function collectPluginAgentOverview(): Promise<PluginAgentOverviewR
 /** 写额度 / 放宽开关（需 confirm；唯一能放开文件 / MCP 工具的入口）；失败返回 false */
 export async function setPluginAgentConfig(
   id: string,
-  patch: { limits?: Partial<PluginAgentLimits>; relax?: { fs?: boolean; mcp?: boolean }; cwd?: string; reset?: boolean },
+  patch: {
+    limits?: Partial<PluginAgentLimits>
+    relax?: {
+      interaction?: boolean
+      files?: boolean
+      web?: boolean
+      code?: boolean
+      knowledge?: boolean
+      subagent?: boolean
+      team?: boolean
+      browser?: boolean
+      browserExtra?: boolean
+      integration?: boolean
+    }
+    cwd?: string
+    reset?: boolean
+  },
 ): Promise<boolean> {
   const api = agentBridge()
   if (!api?.setAgentConfig) return false

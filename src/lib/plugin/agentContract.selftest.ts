@@ -9,7 +9,6 @@
  *
  * 用法：`node scripts/run-selftests.mjs agentContract`
  */
-import { CAPABILITY_TOOL_SLOTS } from '@/lib/agent/capabilities'
 import {
   AGENT_RUN_LIMITS,
   LLM_CONFIG_KEYS,
@@ -17,7 +16,6 @@ import {
   delegableToolFilter,
   delegableToolSet,
   isTokenBudgetEnforced,
-  neverRelaxableSlots,
   normalizeAgentRunResult,
   normalizePluginAgentLimits,
   pickLlmConfig,
@@ -25,7 +23,6 @@ import {
   resolveAgentRunBudget,
   resolveWorkRoot,
   toIpcSafe,
-  untieredSlots,
   withWorkRootHint,
 } from './agentContract'
 import type { PluginPermission } from '@/types/plugin'
@@ -110,20 +107,21 @@ export function runAgentContractSelfTest(): AgentContractCase[] {
 
   // ---------------- 2) 工具分层 fail-closed ----------------
   {
-    const missing = untieredSlots()
-    cases.push({
-      name: '工具分层：现有能力槽全部登记了分层（新增槽位必须来登记，否则自测红）',
-      ok: missing.length === 0,
-      detail: missing.length ? `未登记：${missing.join(', ')}` : `${CAPABILITY_TOOL_SLOTS.length} 个槽位全部已登记`,
-    })
-  }
-  {
     const set = delegableToolSet([])
     const leaked = MUST_BE_DENIED_WHEN_UNPRIVILEGED.filter((t) => set.has(t))
     cases.push({
       name: '零权限插件：文件 / 命令 / 代码 / MCP / 技能 / 递归委派 / 知识库 全部不可委派',
       ok: leaked.length === 0,
       detail: leaked.length ? `泄漏：${leaked.join(', ')}` : `允许集 ${set.size} 项：${[...set].sort().join(' / ')}`,
+    })
+  }
+  {
+    const off = delegableToolSet([])
+    const on = delegableToolSet([], { interaction: true })
+    cases.push({
+      name: '对话与计划属于工具管理能力域：默认关闭，用户显式开启后 ask_user 等工具可用',
+      ok: on.has('ask_user') && !off.has('ask_user') && !on.has('read_file'),
+      detail: `默认 ask_user=${off.has('ask_user')}｜开启后 ask_user=${on.has('ask_user')}`,
     })
   }
   {
@@ -153,6 +151,7 @@ export function runAgentContractSelfTest(): AgentContractCase[] {
       requestedTools: ['ask_user', 'read_file', 'shell', 'my_plugin_ping', 'web_search'],
       pluginPermissions: [],
       pluginOwnTools: ['my_plugin_ping'],
+      relax: { interaction: true },
     })
     cases.push({
       name: '有预设白名单时取交集，并记录被裁项（含插件自有工具——预设没列就不给）',
@@ -209,8 +208,8 @@ export function runAgentContractSelfTest(): AgentContractCase[] {
     })
   }
   {
-    const noPerm = delegableToolSet([], { fs: true })
-    const withFs = delegableToolSet(['fs'], { fs: true })
+    const noPerm = delegableToolSet([], { files: true })
+    const withFs = delegableToolSet(['fs'], { files: true })
     const noRelax = delegableToolSet(['fs'])
     cases.push({
       name: '放宽 fs 是**双条件**：用户开了开关 + 插件自己声明了 fs；只声明 fs 而不开开关仍然不给',
@@ -222,7 +221,7 @@ export function runAgentContractSelfTest(): AgentContractCase[] {
     })
   }
   {
-    const withMcp = delegableToolSet([], { mcp: true })
+    const withMcp = delegableToolSet([], { integration: true })
     cases.push({
       name: '放宽 mcp 只需用户开关（MCP 服务本身是用户配置的，插件只能按 id 引用）',
       ok: withMcp.has('mcp_call'),
@@ -230,25 +229,44 @@ export function runAgentContractSelfTest(): AgentContractCase[] {
     })
   }
   {
-    // 最关键的一条：把插件能声明的权限**全部**声明上、两个开关**全开**，
-    // 命令 / 代码执行 / 技能 / 递归委派 仍然进不来（永不放宽）。
+    // 把插件能声明的权限全部声明上、只开「文件与目录」和「MCP 与插件」两域：
+    // 代码与命令 / 知识与技能 / 子代理仍需用户逐项授权，不能因为声明了权限就自动放行。
     const all: PluginPermission[] = ['fs', 'shell', 'net', 'agent', 'agent.run', 'llm']
-    const set = delegableToolSet(all, { fs: true, mcp: true })
+    const set = delegableToolSet(all, { files: true, integration: true })
     const stillDenied = ['shell', 'run_code', 'skill', 'run_subagent', 'job_output', 'job_kill'].filter((t) => set.has(t))
-    const neverTier = neverRelaxableSlots()
     cases.push({
-      name: '**两个开关全开 + 全部权限声明** → 命令 / 代码 / 技能 / 递归委派仍然进不来',
-      ok: stillDenied.length === 0 && neverTier.length === 4,
+      name: '仅文件 / MCP 能力域授权 + 全部权限声明 → 代码与命令 / 知识与技能 / 子代理仍不可用',
+      ok: stillDenied.length === 0,
       detail: stillDenied.length
         ? `泄漏：${stillDenied.join(', ')}`
-        : `永不放宽的槽位：${neverTier.join(', ')}`,
+        : '声明权限不会自动带出高风险工具；必须逐域授权',
+    })
+  }
+  {
+    // 能力域开关：用户逐项开启后，委派 Agent 才能拿到对应工具。
+    const allDomains = delegableToolSet(['fs'], { files: true, integration: true, web: true, knowledge: true, code: true, subagent: true, team: true, browser: true, browserExtra: true })
+    const expected = ['read_file', 'run_code', 'shell', 'mcp_call', 'skill', 'run_subagent', 'web_search']
+    const missing = expected.filter((t) => !allDomains.has(t))
+    cases.push({
+      name: '能力域逐项授权：按工具管理分组（文件 / 联网 / 代码 / 知识 / 子代理 / Teams / 浏览器 / MCP）放行',
+      ok: missing.length === 0,
+      detail: missing.length ? `缺少：${missing.join(', ')}` : `全部放行（${expected.length} 个代表工具）`,
+    })
+  }
+  {
+    const withWebRelax = delegableToolSet([], { web: true })
+    const noNetNoWeb = delegableToolSet([])
+    cases.push({
+      name: '联网搜索能力域：用户授权后不要求插件代码声明 net；未授权仍拒绝',
+      ok: withWebRelax.has('web_search') && withWebRelax.has('web_fetch') && !noNetNoWeb.has('web_search'),
+      detail: `web 回调=${withWebRelax.has('web_search')}｜未授权=${noNetNoWeb.has('web_search')}`,
     })
   }
   {
     const r = delegableToolFilter({
       requestedTools: ['read_file', 'mcp_call', 'ask_user', 'shell'],
       pluginPermissions: ['fs'],
-      relax: { fs: true, mcp: true },
+      relax: { interaction: true, files: true, integration: true },
     })
     cases.push({
       name: '放宽后仍要与"这次申请的工具"取交集（放宽只是解除拒绝，不是放行一切）',

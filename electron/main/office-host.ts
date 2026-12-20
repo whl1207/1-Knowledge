@@ -24,6 +24,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
+import { popupOfficeViewMenu } from './office-view-menu'
 
 const require_ = createRequire(
   (typeof __filename !== 'undefined' ? __filename : import.meta.url) as string,
@@ -708,6 +709,10 @@ interface ViewEntry {
    * 由上游的放映铺满钩子（setSlidesShowBleed）与 HTML5 全屏事件共同维护。
    */
   showFullScreen?: boolean
+  /** 正在关闭（可能还在等脏文档确认）；此时不能复用给新的打开请求。 */
+  closing?: boolean
+  /** 菜单浮层打开期间只把原生视图临时缩到 0 尺寸，不用 setVisible(false) 以免恢复后白屏/黑屏。 */
+  occluded?: boolean
 }
 
 interface Rect {
@@ -979,7 +984,9 @@ function showBoundsOf(entry: ViewEntry): Rect | null {
 /** 把视图放在宿主窗口的最上层并占满占位区（放映中则铺满整个内容区） */
 function applyBounds(entry: ViewEntry) {
   if (entry.view.webContents.isDestroyed()) return
-  const b = (entry.showFullScreen ? showBoundsOf(entry) : null) ?? entry.bounds
+  const b = entry.occluded
+    ? { x: 0, y: 0, width: 0, height: 0 }
+    : ((entry.showFullScreen ? showBoundsOf(entry) : null) ?? entry.bounds)
   if (!b) return
   entry.view.setBounds({
     x: Math.round(b.x),
@@ -1034,8 +1041,10 @@ function showView(entry: ViewEntry) {
       /* 忽略 */
     }
   }
+  entry.occluded = false
   applyBounds(entry)
   entry.view.setVisible(true)
+  try { entry.view.webContents.invalidate() } catch { /* ignore */ }
 }
 
 /** 挂过「窗口级兜底」监听的宿主窗口（每个窗口一次，视图开了关、关了开也不重复挂） */
@@ -1198,6 +1207,7 @@ export async function autoSaveView(viewId: string, timeoutMs = 120000): Promise<
 export async function closeView(viewId: string): Promise<{ ok: boolean; saved: boolean }> {
   const entry = state.views.get(viewId)
   if (!entry) return { ok: true, saved: false }
+  entry.closing = true
   const mod = state.bundles.get(entry.type)
   const adapter = ADAPTERS[entry.type]
 
@@ -1206,7 +1216,7 @@ export async function closeView(viewId: string): Promise<{ ok: boolean; saved: b
     if (typeof shellApi === 'function') shellApi(entry.hostWindow)
     try {
       const proceed = await mod[adapter.requestClose](entry.view.webContents, entry.hostWindow)
-      if (proceed === false) return { ok: false, saved: false }
+      if (proceed === false) { entry.closing = false; return { ok: false, saved: false } }
     } catch (e) {
       console.warn(`[office] ${viewId} 关闭确认失败:`, (e as Error)?.message)
     }
@@ -1250,11 +1260,18 @@ export async function openInWindow(hostWindow: BrowserWindow, filePath: string):
   if (!fs.existsSync(filePath)) return { ok: false, error: `文件不存在：${filePath}` }
 
   // 同窗口同文件 → 复用
-  for (const entry of state.views.values()) {
-    if (entry.hostWindow === hostWindow && entry.type === type && entry.filePath === filePath) {
-      showView(entry)
-      return { ok: true, viewId: entry.viewId, type, filePath }
+  const reusable = [...state.views.values()].find((entry) =>
+    entry.hostWindow === hostWindow && entry.type === type && entry.filePath === filePath,
+  )
+  if (reusable) {
+    if (reusable.closing) {
+      // 切换到别的视图再切回 Office 时，旧视图的关闭可能还在等保存确认。
+      // 等它真正销毁后再开新视图，避免把即将销毁的 viewId 交还给新组件而黑屏。
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      return openInWindow(hostWindow, filePath)
     }
+    showView(reusable)
+    return { ok: true, viewId: reusable.viewId, type, filePath }
   }
 
   // 同一文件已有隐藏 Worker：先保存并关闭，再交给可见窗口，避免双写
@@ -1379,8 +1396,12 @@ export function registerOfficeHostIpc() {
 
   /** 视图数不变但需要重排时（窗口尺寸变化、视图切换回来）由渲染层调用 */
   ipcMain.handle('office:refresh', (_e, payload: { viewId?: string }) => {
-    const entry = state.views.get(String(payload?.viewId || ''))
-    if (entry) showView(entry)
+    const refreshId = String(payload?.viewId || '')
+    const entry = state.views.get(refreshId)
+    if (entry) {
+      entry.occluded = false
+      showView(entry)
+    }
     return { ok: true }
   })
 
@@ -1391,10 +1412,26 @@ export function registerOfficeHostIpc() {
   ipcMain.handle('office:set-visible', (_e, payload: { viewId?: string; visible?: boolean }) => {
     const entry = state.views.get(String(payload?.viewId || ''))
     if (entry && !entry.view.webContents.isDestroyed()) {
-      entry.view.setVisible(payload?.visible !== false)
+      if (payload?.visible !== false) {
+        entry.occluded = false
+        entry.view.setVisible(true)
+        applyBounds(entry)
+        try { entry.view.webContents.invalidate() } catch { /* ignore */ }
+      } else {
+        entry.occluded = true
+        applyBounds(entry)
+      }
     }
     return { ok: true }
   })
+
+  /** 视图选择浮层：不可聚焦的独立小窗口，浮在 Office 之上，不隐藏/挤动 Office。 */
+  ipcMain.handle('office:popup-view-menu', (event, payload: any) => {
+    const hostWindow = windowFromEvent(event)
+    if (!hostWindow) return undefined
+    return popupOfficeViewMenu(hostWindow, payload || {})
+  })
+
 }
 
 /**

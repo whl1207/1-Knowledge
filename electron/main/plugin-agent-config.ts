@@ -32,8 +32,21 @@ const VERSION = 1
 interface StoredEntry {
   concurrency?: number
   callsPerHour?: number
+  relaxInteraction?: boolean
+  relaxFiles?: boolean
+  relaxWeb?: boolean
+  relaxCode?: boolean
+  relaxKnowledge?: boolean
+  relaxSubagent?: boolean
+  relaxTeam?: boolean
+  relaxBrowser?: boolean
+  relaxBrowserExtra?: boolean
+  relaxIntegration?: boolean
+  /** 旧版本字段，读取时迁移到上面的能力域字段。 */
   relaxFs?: boolean
   relaxMcp?: boolean
+  relaxSkills?: boolean
+  relaxShell?: boolean
   /** 用户为该插件指定的**工作目录**（被委派 agent 的 cwd）。空 / 缺省 = 用调用方给的默认（知识库根） */
   workRoot?: string
 }
@@ -53,7 +66,7 @@ export interface PluginAgentConfig {
 /** 未配置插件的默认状态（= 面板出现之前的行为） */
 export const DEFAULT_PLUGIN_AGENT_CONFIG: Readonly<PluginAgentConfig> = Object.freeze({
   limits: { ...DEFAULT_PLUGIN_AGENT_LIMITS },
-  relax: Object.freeze({ fs: false, mcp: false }) as DelegationRelaxFlags,
+  relax: Object.freeze({ interaction: false, files: false, web: false, code: false, knowledge: false, subagent: false, team: false, browser: false, browserExtra: false, integration: false }) as DelegationRelaxFlags,
   workRoot: '',
 })
 
@@ -73,8 +86,20 @@ function loadStore(): ConfigStore {
       const e: StoredEntry = {}
       if (Number.isFinite(Number((raw as StoredEntry).concurrency))) e.concurrency = Number((raw as StoredEntry).concurrency)
       if (Number.isFinite(Number((raw as StoredEntry).callsPerHour))) e.callsPerHour = Number((raw as StoredEntry).callsPerHour)
-      if ((raw as StoredEntry).relaxFs === true) e.relaxFs = true
-      if ((raw as StoredEntry).relaxMcp === true) e.relaxMcp = true
+      if ((raw as StoredEntry).relaxInteraction === true) e.relaxInteraction = true
+      if ((raw as StoredEntry).relaxFs === true) e.relaxFiles = true
+      if ((raw as StoredEntry).relaxMcp === true) e.relaxIntegration = true
+      if ((raw as StoredEntry).relaxFiles === true) e.relaxFiles = true
+      if ((raw as StoredEntry).relaxWeb === true) e.relaxWeb = true
+      if ((raw as StoredEntry).relaxSkills === true) e.relaxKnowledge = true
+      if ((raw as StoredEntry).relaxKnowledge === true) e.relaxKnowledge = true
+      if ((raw as StoredEntry).relaxShell === true) e.relaxCode = true
+      if ((raw as StoredEntry).relaxCode === true) e.relaxCode = true
+      if ((raw as StoredEntry).relaxSubagent === true) e.relaxSubagent = true
+      if ((raw as StoredEntry).relaxTeam === true) e.relaxTeam = true
+      if ((raw as StoredEntry).relaxBrowser === true) e.relaxBrowser = true
+      if ((raw as StoredEntry).relaxBrowserExtra === true) e.relaxBrowserExtra = true
+      if ((raw as StoredEntry).relaxIntegration === true) e.relaxIntegration = true
       const wr = (raw as StoredEntry).workRoot
       if (typeof wr === 'string' && wr.trim()) e.workRoot = path.resolve(wr)
       if (Object.keys(e).length) byPlugin[id] = e
@@ -105,12 +130,23 @@ function saveStore(): void {
 export function agentConfigOf(pluginId: string): PluginAgentConfig {
   const id = String(pluginId || '').trim()
   if (!id) {
-    return { limits: { ...DEFAULT_PLUGIN_AGENT_LIMITS }, relax: { fs: false, mcp: false }, workRoot: '' }
+    return { limits: { ...DEFAULT_PLUGIN_AGENT_LIMITS }, relax: { interaction: false, files: false, web: false, code: false, knowledge: false, subagent: false, team: false, browser: false, browserExtra: false, integration: false }, workRoot: '' }
   }
   const e = loadStore().byPlugin[id]
   return {
     limits: normalizePluginAgentLimits(e),
-    relax: { fs: e?.relaxFs === true, mcp: e?.relaxMcp === true },
+    relax: {
+      interaction: e?.relaxInteraction === true,
+      files: e?.relaxFiles === true,
+      web: e?.relaxWeb === true,
+      code: e?.relaxCode === true,
+      knowledge: e?.relaxKnowledge === true,
+      subagent: e?.relaxSubagent === true,
+      team: e?.relaxTeam === true,
+      browser: e?.relaxBrowser === true,
+      browserExtra: e?.relaxBrowserExtra === true,
+      integration: e?.relaxIntegration === true,
+    },
     workRoot: typeof e?.workRoot === 'string' ? e.workRoot : '',
   }
 }
@@ -135,17 +171,29 @@ export function setAgentLimits(pluginId: string, raw: unknown): PluginAgentConfi
   return agentConfigOf(id)
 }
 
-/** 写 D5 放宽开关（**唯一**能让被委派 agent 拿到文件 / MCP 工具的入口） */
+/** 写能力域开关（唯一能让被委派 agent 拿到额外能力域的入口） */
 export function setAgentRelax(pluginId: string, raw: unknown): PluginAgentConfig {
   const id = String(pluginId || '').trim()
   if (!id) return agentConfigOf('')
   const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const data = loadStore()
   const entry = data.byPlugin[id] ?? {}
-  if (src.fs === true) entry.relaxFs = true
-  else delete entry.relaxFs
-  if (src.mcp === true) entry.relaxMcp = true
-  else delete entry.relaxMcp
+  const fields: Array<[string, keyof StoredEntry]> = [
+    ['interaction', 'relaxInteraction'],
+    ['files', 'relaxFiles'],
+    ['web', 'relaxWeb'],
+    ['code', 'relaxCode'],
+    ['knowledge', 'relaxKnowledge'],
+    ['subagent', 'relaxSubagent'],
+    ['team', 'relaxTeam'],
+    ['browser', 'relaxBrowser'],
+    ['browserExtra', 'relaxBrowserExtra'],
+    ['integration', 'relaxIntegration'],
+  ]
+  for (const [key, field] of fields) {
+    if (src[key] === true) (entry as Record<string, unknown>)[field] = true
+    else delete (entry as Record<string, unknown>)[field]
+  }
   if (Object.keys(entry).length) data.byPlugin[id] = entry
   else delete data.byPlugin[id]
   saveStore()

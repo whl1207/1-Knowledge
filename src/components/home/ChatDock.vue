@@ -223,7 +223,7 @@ import ChatDockFile from './ChatDockFile.vue'
 import ChatDockJobs from './ChatDockJobs.vue'
 import { fileViewByKey, isPluginViewKey, pluginViewerIdOf } from '@/lib/knowFile/fileViews'
 import { viewerEntryById } from '@/lib/knowFile/fileViewerCatalog'
-import { setOfficeViewsVisible } from '@/lib/knowFile/office'
+import { setOfficeViewsAvoidRect, showOfficeViewMenu } from '@/lib/knowFile/office'
 import {
   DOCK_TAB_KINDS,
   clampDockWidthInRoom,
@@ -401,7 +401,7 @@ const resizing = ref(false)
 const rootEl = ref<HTMLElement | null>(null)
 /** 观察中间聊天区尺寸（左侧列表展开 / 收起、窗口缩放）以便及时收敛宽度 */
 let mainObserver: ResizeObserver | null = null
-let resizeState: { startX: number; startWidth: number; roomWidth: number } | null = null
+let resizeState: { startX: number; startWidth: number; roomWidth: number; pointerId?: number; handle?: HTMLElement | null } | null = null
 
 /**
  * 右侧栏 + 聊天区所在的容器（`.ai-chat-container`）。
@@ -470,6 +470,11 @@ const onResizeMove = (e: PointerEvent) => {
 }
 const onResizeUp = () => {
   if (!resizeState) return
+  try {
+    if (resizeState.handle && resizeState.pointerId != null && resizeState.handle.hasPointerCapture(resizeState.pointerId)) {
+      resizeState.handle.releasePointerCapture(resizeState.pointerId)
+    }
+  } catch { /* ignore */ }
   resizeState = null
   resizing.value = false
   window.removeEventListener('pointermove', onResizeMove)
@@ -480,7 +485,9 @@ const onResizeUp = () => {
 }
 const onResizeDown = (e: PointerEvent) => {
   e.preventDefault()
-  resizeState = { startX: e.clientX, startWidth: props.width, roomWidth: measureRoomWidth() }
+  const handle = e.currentTarget as HTMLElement | null
+  resizeState = { startX: e.clientX, startWidth: props.width, roomWidth: measureRoomWidth(), pointerId: e.pointerId, handle }
+  try { handle?.setPointerCapture(e.pointerId) } catch { /* ignore */ }
   resizing.value = true
   window.addEventListener('pointermove', onResizeMove)
   window.addEventListener('pointerup', onResizeUp)
@@ -563,16 +570,24 @@ async function openTabMenu(tab: ChatDockTab, e: MouseEvent) {
     icon: viewIconOf(v),
     active: v === current,
   }))
+  const picked = await showOfficeViewMenu(views)
+  if (picked !== undefined) {
+    if (picked) {
+      if (typeof activeFilePane?.setView === 'function') activeFilePane.setView(picked)
+      emit('tab-view-change', tab.id, picked)
+    }
+    return
+  }
   const x = Math.max(6, Math.min((rect?.left || 12), window.innerWidth - 186))
-  const y = Math.max(6, Math.min((rect?.bottom || 40) + 4, window.innerHeight - 240))
+  const y = Math.max(6, Math.min((rect?.bottom || 40) + 4, window.innerHeight - views.length * 29 - 32))
   viewMenu.value = { id: tab.id, x, y, views }
-  // 原生 Office 视图永远在 DOM 之上：菜单弹出前先让它让位
-  setOfficeViewsVisible(false)
+  // 原生 Office 视图永远在 DOM 之上：把 Office 临时缩到菜单下方，菜单可见且编辑区不消失。
+  setOfficeViewsAvoidRect({ left: x - 4, top: y - 4, right: x + 196, bottom: y + views.length * 29 + 24 })
 }
-function chooseView(v: string) {
+async function chooseView(v: string) {
   const menu = viewMenu.value
   viewMenu.value = null
-  setOfficeViewsVisible(true)
+  setOfficeViewsAvoidRect(null)
   if (!menu) return
   if (typeof activeFilePane?.setView === 'function') activeFilePane.setView(v)
   emit('tab-view-change', menu.id, v)
@@ -583,7 +598,7 @@ const onViewMenuOutside = (e: Event) => {
   // 点在菜单内部时不能先关菜单，否则 click 还没派发元素就被移除了
   if (e.type !== 'keydown' && (e.target as HTMLElement)?.closest?.('.dock-view-menu')) return
   viewMenu.value = null
-  setOfficeViewsVisible(true)
+  setOfficeViewsAvoidRect(null)
 }
 onMounted(() => {
   document.addEventListener('mousedown', onViewMenuOutside)
@@ -592,6 +607,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', onViewMenuOutside)
   document.removeEventListener('keydown', onViewMenuOutside)
+  if (viewMenu.value) {
+    viewMenu.value = null
+    setOfficeViewsAvoidRect(null)
+  }
 })
 
 defineExpose({ confirmLeaveActive })
@@ -608,15 +627,15 @@ defineExpose({ confirmLeaveActive })
   height: 100%;
   border-left: 1px solid var(--borderColor);
   background-color: var(--backgroundColor);
-  overflow: hidden;
+  overflow: visible;
 }
 .chat-dock.resizing { transition: none; }
 
-/* 左边缘拖动热区（8px，悬停才显形）：放在容器内部，避免被右侧栏开合动画的
-   overflow:hidden wrapper 裁掉（原来 left:-3 会被裁到只剩 5px，拖动很难命中） */
+/* 拖动热区放到右侧栏左边界的左侧（8px）：避免被 Office / 浏览器等原生 WebContentsView 盖住。
+   开合动画期间由 .chat-dock-wrap.dock-slide-enter-active / leave-active 负责裁切。 */
 .chat-dock-resize {
   position: absolute;
-  left: 0;
+  left: -8px;
   top: 0;
   bottom: 0;
   width: 8px;

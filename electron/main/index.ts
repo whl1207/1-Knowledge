@@ -6,6 +6,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import * as http from 'http'
 import { Worker } from 'worker_threads'
+import { spawn, execFile } from 'node:child_process'
 import yaml from 'js-yaml'
 import mammoth from "mammoth"
 import { wordToMarkdown } from './office/word-to-markdown'
@@ -14,7 +15,14 @@ import { asNodeBytes, asUint8 } from './buffer-view'
 // 启动期崩溃留痕（尤其 e2e/无窗口环境：Electron 退出时可能不打印任何 stderr）
 try {
   const log = join(app.getPath('temp'), 'aikm-main-crash.log')
-  fs.writeFileSync(log, `[${new Date().toISOString()}] pid=${process.pid} e2e=${process.env.AIKM_BROWSER_E2E || ''}\n`)
+  // 追加而不是覆盖：二次启动（单实例退出）会经过这里，之前的
+  // render-process-gone / OOM 现场必须保留下来，不能被启动行冲掉。
+  try {
+    if (fs.existsSync(log) && fs.statSync(log).size > 2 * 1024 * 1024) {
+      fs.renameSync(log, `${log}.1`)
+    }
+  } catch { /* 轮转失败不影响启动 */ }
+  fs.appendFileSync(log, `[startup ${new Date().toISOString()}] pid=${process.pid} e2e=${process.env.AIKM_BROWSER_E2E || ''}\n`)
   process.on('uncaughtException', (err: any) => {
     try { fs.appendFileSync(log, `uncaught: ${err?.stack || err}\n`) } catch { /* 忽略 */ }
   })
@@ -676,6 +684,10 @@ app.on('second-instance', (_event, commandLine) => {
   }
   // 主窗口可能已销毁但应用仍在运行（「浏览器 Agent」等窗口还开着）→ 走下面的重建分支
   if (win && !win.isDestroyed()) {
+    // 渲染进程已崩溃但主窗口对象还在：不要只 focus 一张空白窗口，直接重建页面。
+    if (win.webContents.isCrashed()) {
+      try { win.webContents.reload() } catch { /* 窗口可能正在退出 */ }
+    }
     if (win.isMinimized()) win.restore()
     // 折叠到托管区时窗口只是隐藏，visible=false 需要 show() 才能唤回
     if (!win.isVisible()) win.show()
@@ -3229,6 +3241,52 @@ ipcMain.handle('openWithSystemApp', async (event, filePath: string) => {
     return { success: false, error: error.message };
   }
 });
+
+// 打开系统的「打开方式」选择器（Windows 的 Open With / macOS 的应用选择）
+ipcMain.handle('openWithDialog', async (_event, filePath: string) => {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) {
+      return { success: false, error: `路径不存在: ${filePath}` };
+    }
+    if (process.platform === 'win32') {
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn('rundll32.exe', ['shell32.dll,OpenAs_RunDLL', filePath], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        })
+        child.once('error', reject)
+        child.once('spawn', () => {
+          child.unref()
+          resolve()
+        })
+      })
+      return { success: true }
+    }
+    if (process.platform === 'darwin') {
+      const app = await new Promise<string>((resolve, reject) => {
+        execFile(
+          'osascript',
+          ['-e', 'POSIX path of (choose application with prompt "Choose an application to open this file")'],
+          { timeout: 120000 },
+          (err, stdout) => err ? reject(err) : resolve(String(stdout || '').trim()),
+        )
+      })
+      if (!app) return { success: false, error: 'cancelled' }
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn('open', ['-a', app, filePath], { stdio: 'ignore' })
+        child.once('error', reject)
+        child.once('exit', (code) => code === 0 ? resolve() : reject(new Error('open failed')))
+      })
+      return { success: true }
+    }
+    // Linux 没有统一的系统应用选择器：退回默认应用，仍保留「打开所在位置」能力。
+    const err = await shell.openPath(filePath)
+    return err ? { success: false, error: err } : { success: true }
+  } catch (error: any) {
+    return { success: false, error: error?.message || String(error) }
+  }
+})
 
 ipcMain.handle('readFileBase64', async (event, filePath) => {
   try {

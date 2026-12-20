@@ -102,6 +102,7 @@ const windowPort: WindowPort = {
 /** 无系统集成：用浏览器下载 / 分享代替，调用方按失败处理 */
 const shellPort: ShellPort = {
   async openWithSystemApp() { return { success: false, error: 'not-supported' } },
+  async openWithDialog() { return { success: false, error: 'not-supported' } },
   async revealInFolder() { return false },
   async openByApp() { /* 无系统集成 */ },
   async registerShortcut() { return { success: false, error: 'not-supported' } },

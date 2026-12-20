@@ -200,3 +200,69 @@ function ipc(): any {
 export function isOfficeRuntime(): boolean {
   return isElectronRuntime()
 }
+
+export interface OfficeViewAvoidRect {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+
+let currentAvoidRect: OfficeViewAvoidRect | null = null
+const avoidHandlers = new Set<(rect: OfficeViewAvoidRect | null) => void>()
+
+/** 当前 DOM 浮层（视图菜单）遮挡的区域；Office 占位区会临时缩到该区域下方，保持可见。 */
+export function getOfficeViewsAvoidRect(): OfficeViewAvoidRect | null {
+  return currentAvoidRect
+}
+
+export function registerOfficeViewAvoid(handler: (rect: OfficeViewAvoidRect | null) => void): () => void {
+  avoidHandlers.add(handler)
+  return () => { avoidHandlers.delete(handler) }
+}
+
+export function setOfficeViewsAvoidRect(rect: OfficeViewAvoidRect | null): void {
+  currentAvoidRect = rect
+  for (const fn of avoidHandlers) {
+    try { fn(rect) } catch { /* 单个视图失败不影响其它视图 */ }
+  }
+}
+
+export interface OfficeViewMenuItem {
+  value: string
+  label: string
+  icon?: string
+  active?: boolean
+}
+
+/**
+ * 用独立浮层窗口选择文件视图。浮层不抢焦点，也不隐藏/缩小 Office；
+ * 返回 undefined 表示当前环境不支持浮层（调用方走 DOM 菜单兜底）。
+ */
+export async function showOfficeViewMenu(items: OfficeViewMenuItem[]): Promise<string | null | undefined> {
+  const api = ipc()
+  if (!api || typeof api.invoke !== 'function' || !items.length) return undefined
+  const cs = typeof document !== 'undefined' ? getComputedStyle(document.body) : null
+  const style = (name: string, fallback: string) => cs?.getPropertyValue(name).trim() || fallback
+  const styles = {
+    '--backgroundColor': style('--backgroundColor', '#1c2028'),
+    '--borderColor': style('--borderColor', '#3a4352'),
+    '--fontColor': style('--fontColor', '#d6dbe4'),
+    '--fontActiveColor': style('--fontActiveColor', '#f0c75e'),
+    '--menuActiveColor': style('--menuActiveColor', '#343b47'),
+  }
+  const cancel = () => { try { api.send('office:cancel-view-menu') } catch { /* ignore */ } }
+  const onDown = () => cancel()
+  const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') cancel() }
+  document.addEventListener('mousedown', onDown, true)
+  document.addEventListener('keydown', onKey, true)
+  try {
+    const picked = await api.invoke('office:popup-view-menu', { items, styles })
+    return picked === null || typeof picked === 'string' ? picked : undefined
+  } catch {
+    return undefined
+  } finally {
+    document.removeEventListener('mousedown', onDown, true)
+    document.removeEventListener('keydown', onKey, true)
+  }
+}

@@ -215,6 +215,9 @@ let maxMcpDepth = envInt('AIKM_MCP_MAX_DEPTH', 3, 1, 16)
 const MCP_AGENT_IDLE_MS = envInt('AIKM_MCP_AGENT_IDLE_MS', 2 * 60 * 1000, 60_000, 24 * 60 * 60 * 1000)
 const MCP_AUTO_ARCHIVE_MS = envInt('AIKM_MCP_AUTO_ARCHIVE_MS', 2 * 60 * 1000, 0, 7 * 24 * 60 * 60 * 1000)
 const MCP_MAX_TOTAL_MEMORY_MB = envInt('AIKM_MCP_MAX_TOTAL_MEMORY_MB', 6144, 1024, 32768)
+/** 已完成 MCP run 的内存保留：太旧或超过上限就清理，避免长跑几小时后 agent_list/状态表越拖越慢。 */
+const MCP_RUN_TTL_MS = envInt('AIKM_MCP_RUN_TTL_MS', 6 * 60 * 60 * 1000, 60_000, 7 * 24 * 60 * 60 * 1000)
+const MCP_MAX_FINISHED_RUNS = envInt('AIKM_MCP_MAX_FINISHED_RUNS', 200, 20, 2000)
 let cleanupTimer: ReturnType<typeof setInterval> | null = null
 let focusedAgentId: string | null = null
 
@@ -845,10 +848,10 @@ function findRun(target: string): McpAgentRun | null {
   return runs.get(key) || Array.from(runs.values()).find((r) => r.name === key) || null
 }
 
-function publicRun(run: McpAgentRun): any {
+function publicRun(run: McpAgentRun, opts: { includeOutput?: boolean } = {}): any {
   const running = run.status === 'queued' || run.status === 'running'
   const last = run.events[run.events.length - 1]
-  return {
+  const result: any = {
     name: run.name,
     run_id: run.id,
     chat_id: run.chatId,
@@ -859,9 +862,10 @@ function publicRun(run: McpAgentRun): any {
     turn: run.turn,
     progress: running ? (last ? last.type : 'running') : run.status,
     next_after: run.eventSeq,
-    output: run.output,
     error: run.error || null,
   }
+  if (opts.includeOutput !== false) result.output = run.output
+  return result
 }
 
 /** 当前打开会话的 Host 侧投影快照：Renderer 不再重放逐 token 事件。 */
@@ -900,6 +904,8 @@ export function getAgentMcpSnapshot(key: string, afterRevision = 0): any {
 export function getAgentMcpStatusTable(): Record<string, { status: string; updatedAt: number; run_id: string; name: string }> {
   const table: Record<string, { status: string; updatedAt: number; run_id: string; name: string }> = {}
   for (const run of runs.values()) {
+    // Home 只关心活跃/排队状态；终态历史项太多时也会拖慢每 2 秒一次的状态轮询。
+    if (run.status !== 'queued' && run.status !== 'running') continue
     table[run.chatId] = {
       status: run.status,
       updatedAt: run.endedAt || Date.now(),
@@ -1011,7 +1017,7 @@ export function listAgentMcpToolNames(): string[] {
   return [
     'agent_workspaces', 'agent_presets',
     'agent_start', 'agent_run', 'agent_wait', 'agent_trace', 'agent_send', 'agent_answer',
-    'agent_list', 'agent_interrupt', 'agent_result', 'agent_status', 'agent_cancel',
+    'agent_list', 'agent_cleanup', 'agent_interrupt', 'agent_result', 'agent_status', 'agent_cancel',
   ]
 }
 
@@ -1136,8 +1142,29 @@ async function ensureServer(): Promise<any> {
         },
         {
           name: 'agent_list',
-          description: 'List MCP agents in the current tree with status, depth, step and capacity.',
-          inputSchema: { type: 'object', properties: {} },
+          description: 'List MCP agents in the current tree with status, depth, step and capacity. Archived outputs are omitted by default to keep the response small.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              limit: { type: 'number', description: 'Max agents to return; default 300, 0 = all' },
+              offset: { type: 'number', description: 'Pagination offset; default 0' },
+              status: { type: 'string', description: 'Optional status filter: queued/running/completed/error/cancelled' },
+              active_only: { type: 'boolean', description: 'Only return queued/running agents' },
+              include_output: { type: 'boolean', description: 'Include final output text (can be very large); default false' },
+            },
+          },
+        },
+        {
+          name: 'agent_cleanup',
+          description: 'Remove finished MCP runs from agent_list memory; running/queued runs are never removed. Optionally delete their Home chat archives.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              max_age_ms: { type: 'number', description: 'Only clean runs finished at least this old; default 0 = all finished' },
+              status: { type: 'string', description: 'Optional finished status filter: completed/error/cancelled' },
+              delete_chats: { type: 'boolean', description: 'Also delete the related Home chat archives; default false' },
+            },
+          },
         },
         {
           name: 'agent_interrupt',
@@ -1278,9 +1305,65 @@ async function ensureServer(): Promise<any> {
           return textResult({ accepted: ok, target: run.name, run_id: run.id })
         }
         if (name === 'agent_list') {
-          const list = Array.from(runs.values()).map(publicRun)
-          const running = list.filter((r) => r.status === 'running' || r.status === 'queued').length
-    return textResult({ running, limit: maxMcpAgents, agents: list })
+          const all = Array.from(runs.values())
+          const statusFilter = String(args?.status || '').trim()
+          const activeOnly = args?.active_only === true
+          const filtered = all.filter((run) => {
+            if (activeOnly && run.status !== 'queued' && run.status !== 'running') return false
+            return !statusFilter || run.status === statusFilter
+          })
+          // 运行中的任务优先保留；历史完成项按时间倒序。默认只回 300 条且不带终态 output，
+          // 避免 1000+ 历史会话把 agent_list 的 JSON 序列化拖到 20 秒以上。
+          filtered.sort((a, b) => {
+            const ar = a.status === 'queued' || a.status === 'running' ? 0 : 1
+            const br = b.status === 'queued' || b.status === 'running' ? 0 : 1
+            if (ar !== br) return ar - br
+            return (b.endedAt || b.startedAt || 0) - (a.endedAt || a.startedAt || 0)
+          })
+          const requestedLimit = args?.limit === undefined ? 300 : Number(args.limit)
+          const limit = Number.isFinite(requestedLimit) && requestedLimit > 0
+            ? Math.min(5000, Math.floor(requestedLimit))
+            : 0
+          const offset = Math.max(0, Math.floor(Number(args?.offset) || 0))
+          const page = limit ? filtered.slice(offset, offset + limit) : filtered.slice(offset)
+          const list = page.map((run) => publicRun(run, { includeOutput: args?.include_output === true }))
+          const running = all.filter((r) => r.status === 'running' || r.status === 'queued').length
+          return textResult({
+            running,
+            limit: maxMcpAgents,
+            total: all.length,
+            returned: list.length,
+            truncated: page.length < filtered.length || offset > 0,
+            agents: list,
+          })
+        }
+        if (name === 'agent_cleanup') {
+          const maxAge = Math.max(0, Number(args?.max_age_ms) || 0)
+          const statusFilter = String(args?.status || '').trim()
+          const deleteChats = args?.delete_chats === true
+          const now = Date.now()
+          let removed = 0
+          let deletedChats = 0
+          let skippedRunning = 0
+          for (const [id, run] of [...runs]) {
+            if (run.status === 'queued' || run.status === 'running') { skippedRunning++; continue }
+            if (statusFilter && run.status !== statusFilter) continue
+            const finishedAt = Number(run.endedAt) || Number(run.startedAt) || 0
+            if (maxAge > 0 && now - finishedAt < maxAge) continue
+            runs.delete(id)
+            try { run.unsubscribe?.() } catch { /* ignore */ }
+            try { browserAgentService.closeOwnerTabs(run.agentId) } catch { /* ignore */ }
+            void disposeAgent(run.agentId).catch(() => { /* ignore */ })
+            removed++
+            if (deleteChats && run.chatId) {
+              try {
+                await chatStore.deleteChat(run.chatId)
+                deletedChats++
+              } catch { /* ignore */ }
+            }
+          }
+          if (deletedChats > 0) broadcastChatsChanged()
+          return textResult({ removed, deleted_chats: deletedChats, skipped_running: skippedRunning, remaining: runs.size })
         }
         if (name === 'agent_interrupt') {
           const run = findRun(args?.target || args?.run_id)
@@ -1383,15 +1466,30 @@ async function cleanupFinishedRuns(): Promise<void> {
     }
   }
   if (changedChats) broadcastChatsChanged()
+  // 自动清掉超过 24 小时的已完成 run 元数据，避免长期运行时 agent_list 无限增长。
+  pruneAgentMcpRuns()
 }
 
-/** 清理已结束很久的 run 元数据（不销毁 agent；agent 由自身生命周期回收）。 */
-export function pruneAgentMcpRuns(maxAgeMs = 24 * 60 * 60 * 1000): void {
+/** 清理已结束的 run 元数据，并保留最近一定数量，避免长跑积累。 */
+export function pruneAgentMcpRuns(maxAgeMs = MCP_RUN_TTL_MS): void {
   const now = Date.now()
+  const remove = (id: string, run: McpAgentRun) => {
+    runs.delete(id)
+    try { run.unsubscribe?.() } catch { /* ignore */ }
+    try { browserAgentService.closeOwnerTabs(run.agentId) } catch { /* ignore */ }
+    void disposeAgent(run.agentId).catch(() => { /* ignore */ })
+  }
   for (const [id, run] of runs) {
     if (run.endedAt && now - run.endedAt > maxAgeMs) {
-      runs.delete(id)
-      void disposeAgent(run.agentId).catch(() => { /* ignore */ })
+      remove(id, run)
     }
+  }
+  const finished = Array.from(runs.entries())
+    .filter(([, run]) => !!run.endedAt)
+    .sort((a, b) => Number(a[1].endedAt) - Number(b[1].endedAt))
+  const excess = finished.length - MCP_MAX_FINISHED_RUNS
+  for (let i = 0; i < excess; i++) {
+    const [id, run] = finished[i]
+    remove(id, run)
   }
 }

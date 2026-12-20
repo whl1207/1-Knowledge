@@ -250,8 +250,8 @@ export function registerPluginAgentIpc(): void {
   /**
    * 写某插件的额度与放宽开关（「插件权限」页签）。需用户确认。
    *
-   * 这是**唯一**能让被委派 agent 拿到文件 / MCP 工具的入口 —— 插件自己够不到 IPC，
-   * 只能用 `ctx.agent.run` 申请，是否放宽由用户在界面上亲手决定。
+ * 这是唯一能让被委派 agent 拿到额外工具能力域（文件 / 联网 / MCP / 技能 / 命令 / 代码 / 子智能体）的入口。
+ * 插件自己够不到 IPC，只能申请；是否授予由用户在界面上亲手决定。
    */
   registerIpc('plugin:agent:config-set', (payload) => {
     const pluginId = String(payload?.pluginId ?? '').trim()
@@ -290,7 +290,9 @@ export function registerPluginAgentIpc(): void {
     const cfg = agentConfigOf(pluginId)
     console.info(
       `[plugin-agent] [audit] ${pluginId} 额度=${cfg.limits.concurrency}/${cfg.limits.callsPerHour === 0 ? '∞' : cfg.limits.callsPerHour}` +
-        ` 放宽 fs=${cfg.relax.fs === true} mcp=${cfg.relax.mcp === true}` +
+        ` 能力域 interaction=${cfg.relax.interaction === true} files=${cfg.relax.files === true} web=${cfg.relax.web === true} code=${cfg.relax.code === true}` +
+        ` knowledge=${cfg.relax.knowledge === true} subagent=${cfg.relax.subagent === true} team=${cfg.relax.team === true}` +
+        ` browser=${cfg.relax.browser === true} browserExtra=${cfg.relax.browserExtra === true} integration=${cfg.relax.integration === true}` +
         ` 工作目录=${cfg.workRoot || '(默认：知识库根)'}${wantsReset ? '（已撤销自定义）' : ''}`,
     )
     return {

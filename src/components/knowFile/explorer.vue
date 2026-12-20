@@ -234,6 +234,7 @@
   import search from '@/components/knowFile/search.vue'
 import { getPlatform, hasCapability } from '@/platform'
 import { useTallLayout } from '@/composables/useTallLayout'
+import { setOfficeViewsAvoidRect, showOfficeViewMenu } from '@/lib/knowFile/office'
   
   const store = usestore();
 
@@ -410,13 +411,14 @@ import { useTallLayout } from '@/composables/useTallLayout'
     return def ? (store.locales === 'zh' ? def.name : def.labelEn) : key
   }
   const viewIconOfKey = (key: string): string => fileViewByKey(key)?.icon || 'fa fa-eye'
-  const closeTabViewMenu = () => { tabViewMenu.value = null }
+  const closeTabViewMenu = () => { tabViewMenu.value = null; setOfficeViewsAvoidRect(null) }
   const onTabViewMenuOutside = (e: Event) => {
     if (!tabViewMenu.value) return
     if (e.type === 'keydown' && (e as KeyboardEvent).key !== 'Escape') return
     // 点在菜单内部（选项按钮）时不能先关菜单，否则 click 还没派发元素就被移除了
     if (e.type !== 'keydown' && (e.target as HTMLElement)?.closest?.('.know-tab-view-menu')) return
     tabViewMenu.value = null
+    setOfficeViewsAvoidRect(null)
   }
 
   /**
@@ -444,15 +446,26 @@ import { useTallLayout } from '@/composables/useTallLayout'
     const views: string[] = Array.isArray(pane?.availableViews) ? pane.availableViews.slice() : []
     if (views.length <= 1) return
     const current = String(pane?.viewType || activeFileTab.value?.view || views[0])
+    const picked = await showOfficeViewMenu(views.map((v) => ({ value: v, label: viewNameOfKey(v), icon: viewIconOfKey(v), active: v === current })))
+    if (picked !== undefined) {
+      if (picked) {
+        if (pane && activeFileTab.value?.path === tab.path && typeof pane.setView === 'function') pane.setView(picked)
+        onFileTabViewChange(tab.path, picked)
+      }
+      return
+    }
     const menuWidth = 180
     const x = Math.max(6, Math.min((rect?.left || 12), window.innerWidth - menuWidth - 6))
-    const y = Math.max(6, Math.min((rect?.bottom || 40) + 4, window.innerHeight - 240))
+    const y = Math.max(6, Math.min((rect?.bottom || 40) + 4, window.innerHeight - views.length * 29 - 32))
     tabViewMenu.value = { path: tab.path, x, y, views, current }
+    // 原生 Office 视图永远在 DOM 之上：把 Office 临时缩到菜单下方，菜单可见且编辑区不消失。
+    setOfficeViewsAvoidRect({ left: x - 4, top: y - 4, right: x + menuWidth + 8, bottom: y + views.length * 29 + 24 })
   }
 
-  function chooseTabView(view: string) {
+  async function chooseTabView(view: string) {
     const menu = tabViewMenu.value
     tabViewMenu.value = null
+    setOfficeViewsAvoidRect(null)
     if (!menu) return
     // 同一刻 FileWindow 一定对应激活标签；直接调它的 setView 可避免等 props 回写
     const pane: any = filePaneRef.value
@@ -722,6 +735,7 @@ import { useTallLayout } from '@/composables/useTallLayout'
     window.removeEventListener('keydown', onSearchKeydown);
     document.removeEventListener('mousedown', onTabViewMenuOutside)
     document.removeEventListener('keydown', onTabViewMenuOutside)
+    if (tabViewMenu.value) setOfficeViewsAvoidRect(null)
     unsubFileContent?.()
     unsubFileContent = null
   });
