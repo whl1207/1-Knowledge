@@ -4,6 +4,7 @@
  * 参数值支持三种写法：字面量、`[节点, 变量]` 数组引用、`{{#节点.变量#}}` 模板串。
  */
 import { mcpManager } from '@/platform/mcpManager'
+import { mcpGuardTimeoutMs } from '@/shared/mcpTimeout'
 import { resolveSelector, stringifyValue } from '../../template'
 import type { NodeExecutionContext } from '../../types'
 
@@ -15,6 +16,8 @@ export interface McpServerConfigLike {
   args?: string | string[]
   env?: Record<string, string> | string
   server_url?: string
+  /** 单次 MCP 调用超时（毫秒）；引用设置中的服务时沿用其 timeoutMs */
+  timeoutMs?: number
 }
 
 /** 解析参数对象里的变量引用 */
@@ -61,7 +64,9 @@ export async function callMcpTool(
 
   try {
     ctx.log('info', `调用工具 ${params.toolName}，参数 ${JSON.stringify(params.parameters).slice(0, 200)}`)
-    const result = await mcpManager.callTool(connKey, params.toolName, params.parameters, serverId, params.timeoutMs ?? 120000)
+    // 外层只作保护：必须比服务配置的 timeoutMs 略大，避免抢先杀掉正常的长调用。
+    const guardTimeoutMs = mcpGuardTimeoutMs(params.timeoutMs ?? params.serverConfig?.timeoutMs)
+    const result = await mcpManager.callTool(connKey, params.toolName, params.parameters, serverId, guardTimeoutMs)
     if (!result?.success) throw new Error(String(result?.error || '工具调用失败'))
     const payload = result.data ?? ''
     return {

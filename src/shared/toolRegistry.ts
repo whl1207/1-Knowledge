@@ -289,7 +289,15 @@ export class ToolRegistry {
     let result: ToolResult
     const external = ctx?.signal
     const controller = new AbortController()
-    const declaredTimeout = Number(def.timeoutMs)
+    let declaredTimeout = Number(def.timeoutMs)
+    if (typeof def.getTimeoutMs === 'function') {
+      try {
+        const dynamicTimeout = Number(def.getTimeoutMs(currentInput, ctx))
+        if (Number.isFinite(dynamicTimeout) && dynamicTimeout > 0) declaredTimeout = dynamicTimeout
+      } catch (err) {
+        console.error(`[toolRegistry] 工具 ${def.name} 的动态超时计算失败，回退静态超时:`, err)
+      }
+    }
     const timeoutMs = Number.isFinite(declaredTimeout) && declaredTimeout > 0
       ? declaredTimeout
       : DEFAULT_TOOL_TIMEOUT_MS

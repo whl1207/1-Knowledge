@@ -62,6 +62,7 @@ const MAX_OUTPUT = 9000 // 单次工具返回文本上限（超出截断）
 const DEFAULT_MAX_ROWS = 50 // pg_query 默认返回行数
 const HARD_MAX_ROWS = 500 // pg_query 返回行数硬上限
 const DEFAULT_STATEMENT_TIMEOUT_MS = 30000 // 单条 SQL 超时（默认 30s）
+const MAX_STATEMENT_TIMEOUT_MS = 3_600_000 // 单条 SQL 超时上限（1 小时；需要更长请优化查询/走专门作业）
 const DEFAULT_CONNECT_TIMEOUT_MS = 10000
 const CELL_MAX_CHARS = 120 // 表格单元格最大字符数
 
@@ -148,7 +149,7 @@ export function resolveSettings(): PgSettings {
     ssl,
     schema: pickEnv(['PG_MCP_SCHEMA', 'PGSCHEMA']),
     maxRows: clampInt(pickEnv(['PG_MCP_MAX_ROWS']), DEFAULT_MAX_ROWS, 1, HARD_MAX_ROWS),
-    statementTimeoutMs: clampInt(pickEnv(['PG_MCP_STATEMENT_TIMEOUT_MS']), DEFAULT_STATEMENT_TIMEOUT_MS, 1000, 600000),
+    statementTimeoutMs: clampInt(pickEnv(['PG_MCP_STATEMENT_TIMEOUT_MS']), DEFAULT_STATEMENT_TIMEOUT_MS, 1000, MAX_STATEMENT_TIMEOUT_MS),
     connectTimeoutMs: clampInt(pickEnv(['PG_MCP_CONNECT_TIMEOUT_MS']), DEFAULT_CONNECT_TIMEOUT_MS, 1000, 60000),
     configured: !!(connectionString || host || database),
   }
@@ -221,7 +222,10 @@ async function detectUserSchema(client: any): Promise<string> {
 }
 
 function settingsKey(s: PgSettings): string {
-  return [s.connectionString, s.host, s.port, s.database, s.user, s.password, s.ssl ? 'ssl' : ''].join('|')
+  // 超时也属于连接级配置（statement_timeout 在连接上设置）：只改超时必须重建连接，
+  // 否则复用旧 pg.Client 会继续按旧超时运行，界面上的新值完全不生效。
+  return [s.connectionString, s.host, s.port, s.database, s.user, s.password, s.ssl ? 'ssl' : '',
+    s.statementTimeoutMs, s.connectTimeoutMs].join('|')
 }
 
 async function dropClient(): Promise<void> {
@@ -317,7 +321,7 @@ function decorateError(err: any, s: PgSettings): string {
       `查询被取消：超过语句超时（当前 ${s.statementTimeoutMs} 毫秒）。` +
       `⚠ 该项单位是**毫秒**：120 秒应填 120000（常见误填：填 1000 或 1 = 只有 1 秒）。` +
       ` 在「设置 → 工具 → MCP → PostgreSQL 查询 → 配置 → 环境变量 env」调整 PG_MCP_STATEMENT_TIMEOUT_MS，` +
-      `并把该服务右上角「调用超时（秒）」设为 ≥ 200；同时收窄条件/避免大表全表扫。`
+      `并把该服务右上角「调用超时（秒）」设为不低于语句超时（MCP 调用层会自动附加余量）；同时收窄条件/避免大表全表扫。`
     )
   }
   if (code === '25006') return `当前事务为只读，禁止写操作（本服务只允许查询）。`
@@ -1977,7 +1981,7 @@ export function toolDefinitions(): any[] {
     {
       name: 'pg_query',
       description:
-        '执行只读 SQL 查询（SELECT / WITH ... SELECT / TABLE / VALUES / SHOW / EXPLAIN）：支持聚合、CTE、JOIN、窗口函数与全文/模糊匹配。服务端强制只读事务、30 秒语句超时，缺省 LIMIT 会自动补上，返回 Markdown 表格。统计文献数量、被引分布、机构/年份分布、关键词共现等分析都走它。',
+        '执行只读 SQL 查询（SELECT / WITH ... SELECT / TABLE / VALUES / SHOW / EXPLAIN）：支持聚合、CTE、JOIN、窗口函数与全文/模糊匹配。服务端强制只读事务、默认30秒语句超时（可用 PG_MCP_STATEMENT_TIMEOUT_MS 调整，单位毫秒，最大 3600000），缺省 LIMIT 会自动补上，返回 Markdown 表格。统计文献数量、被引分布、机构/年份分布、关键词共现等分析都走它。',
       inputSchema: {
         type: 'object',
         properties: {

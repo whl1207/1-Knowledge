@@ -24,6 +24,8 @@ export interface ToolExecutionContext {
   agentId?: string
   /** 归属会话 id */
   sessionId?: string
+  /** 归属 Home 聊天 id（用于后台任务按会话归属展示；与 agent/session id 不同） */
+  chatId?: string
   /** 作用域键（agent id / preset 名），决定读取哪一层注册 */
   scope?: string
   /** 工作区根目录（读写类工具用于路径围栏） */
@@ -115,6 +117,12 @@ export interface ToolDefinition {
    * 并把派生 AbortSignal 传给 handler；工具应观察 signal 尽快释放资源。
    */
   timeoutMs?: number
+  /**
+   * 按本次入参/上下文动态计算单次调用超时（毫秒）；返回正数时优先于 timeoutMs。
+   * 用于超时取决于调用参数或所选下游服务的工具（例如 mcp_call 取 MCP 服务配置）。
+   * 返回无效值 / 抛错时回退 timeoutMs，再回退 DEFAULT_TOOL_TIMEOUT_MS。
+   */
+  getTimeoutMs?: (input: any, ctx: ToolExecutionContext) => number | undefined
   /** 真正执行工具 */
   handler: (input: any, ctx: ToolExecutionContext) => Promise<ToolResult> | ToolResult
 }

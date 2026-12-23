@@ -127,7 +127,7 @@
                 'chat-swarm': element.chat.mode === 'swarm',
                 archived: element.chat.archived
               }"
-              @click="openChatFromList(element.originalIndex)"
+              @click="openChatFromList(element.chat.id)"
               @contextmenu.stop="onChatNavContextMenu($event, element.originalIndex)"
             >
               <div class="chat-item-body">
@@ -235,7 +235,7 @@
             </svg>
           </div>
         </div>
-        <ShellJobsBadge />
+        <ShellJobsBadge :chat-id="String(currentChat.id || '')" :owner-ids="currentChatJobOwners" />
         <!-- 右侧栏开关（DSH 同款）：文件 / 终端 / 浏览器，配置按聊天各自保存；
              样式与左侧 fa-bars 开关一致（纯图标，无边框 / 无盒底） -->
         <div
@@ -1704,6 +1704,8 @@
       :chat-workspace="chatWorkspacePath"
       :no-workspace="noWorkspaceSelected"
       :branch-available="hasBranches"
+      :chat-id="String(currentChat.id || '')"
+      :job-owner-ids="currentChatJobOwners"
       :zh="store.locales == 'zh'"
       @update:width="onDockResize"
       @resize-end="onDockResizeEnd"
@@ -1957,6 +1959,7 @@ import { loadChatArchive, loadChatIndex, loadChatById, loadChatWindowById, delet
 import SchedulePanel from '@/components/schedule/SchedulePanel.vue'
 import { ackScheduleDelivery, onScheduleEvent, pendingScheduleDeliveries, type SchedulePendingItem } from '@/lib/scheduleClient'
 import { projectSessionEvents } from '@/lib/agent/sessionLogImport'
+import { chatJobOwnerIds, jobMatchesChat } from '@/shared/jobScope'
 import { anyModelConfigured } from '@/components/onboarding/onboardingState'
 import { ref, computed, watch, nextTick, onMounted, onUpdated, onBeforeUnmount, type Ref } from 'vue'
 import { usestore } from '@/store'
@@ -2443,6 +2446,9 @@ async function ensureJobsWatch(): Promise<void> {
       if (ev?.type !== 'job/start') return
       // agent 自身的 turn 不作为「后台任务」弹侧栏，避免每个回合都抢面板
       if (ev.job?.kind === 'agent') return
+      // 只对当前聊天自己的后台任务自动展开。别的会话的 shell/subagent 在后台跑时，
+      // 当前打开的聊天（以及它的右侧栏）必须保持原样，不能“别人的任务跳出来”。
+      if (!jobMatchesChat(ev.job, { chatId: currentChat.value?.id, ownerIds: currentChatJobOwners.value })) return
       autoOpenJobsDock()
     }) ?? null
   } catch {
@@ -3753,6 +3759,19 @@ const onInputContextMenu = (e: MouseEvent) => {
 
 // ==================== 计算属性 ====================
 const currentChat = computed(() => chats.value[currentChatIndex.value])
+/**
+ * 当前聊天可认领的后台任务 owner：
+ *  - 本会话 agent 的 sessionId（shell/subagent job.owner = 该 id）；
+ *  - 当前聊天正在运行的项目组（swarm job 的 owner='swarm'）。
+ * 仅用于右侧栏/顶栏/自动展开的任务归属判断；不改变主进程的任务生命周期。
+ */
+const currentChatJobOwners = computed<string[]>(() => {
+  const chat: any = currentChat.value
+  if (!chat) return []
+  const extra: string[] = []
+  if (chat.mode === 'swarm' && String(swarmRunChatId.value || '') === String(chat.id || '')) extra.push('swarm')
+  return chatJobOwnerIds(chat, extra)
+})
 /** 大会话正文从主进程加载期间先显示骨架，避免整块白屏。 */
 const chatHydrating = ref(false)
 /** 正在加载更早的窗口。 */
@@ -8192,27 +8211,51 @@ const onChatsChangedRemote = async () => {
           void nextTick(() => refreshRenderedMermaid())
           return
         }
-        // MCP 的启动/完成广播不应让普通会话整表重载。只把 MCP 的索引摘要
-        // 原地合并到列表；当前普通会话的 messages / DOM 完全不动。
-        if (currentChat.value?.mcpOrigin !== true) {
-          const oldById = new Map((chats.value || []).map((c: any) => [String(c?.id ?? ''), c]))
-          const onlyMcpChanges = incoming.every((c: any) => {
-            if (c?.mcpOrigin === true) return true
-            const old: any = oldById.get(String(c?.id ?? ''))
-            return !old || (old.archived === c.archived && old.isGenerating === c.isGenerating && old.title === c.title)
-          })
-          if (onlyMcpChanges && incoming.length === chats.value.length) {
-            for (const c of incoming) {
-              if (c?.mcpOrigin !== true) continue
-              const old: any = oldById.get(String(c.id))
-              if (!old) continue
-              const keepMessages = old.messages
-              const keepLazy = old._lazy
-              Object.assign(old, c, { messages: keepMessages, _lazy: keepLazy })
+        // MCP 的启动/标题/完成广播不应让聊天区整表重载，也不应改变当前打开的会话。
+        // 只有“新增 MCP 会话”（上面的 added 分支）和 MCP 元数据变化时，按 id 原地合并：
+        // 当前打开的 MCP 会话保持原对象、原滚动位置，正文由 MCP 镜像轮询维护；
+        // 其它 MCP 会话在后台替换为最新投影，等用户切换过去时再实时镜像。
+        const oldById = new Map((chats.value || []).map((c: any) => [String(c?.id ?? ''), c]))
+        const onlyMcpChanges = incoming.every((c: any) => {
+          if (c?.mcpOrigin === true) return true
+          const old: any = oldById.get(String(c?.id ?? ''))
+          return !!old && old.mcpOrigin !== true
+            && old.archived === c.archived && old.isGenerating === c.isGenerating && old.title === c.title
+        })
+        if (onlyMcpChanges && incoming.length === chats.value.length) {
+          const currentId = String(currentChat.value?.id || '')
+          let needRefreshCurrent = false
+          for (const c of incoming) {
+            if (c?.mcpOrigin !== true) continue
+            const id = String(c.id || '')
+            const old: any = oldById.get(id)
+            if (!old) continue
+            if (id === currentId) {
+              const oldCount = Array.isArray(old.messages) ? old.messages.length : 0
+              const incomingCount = Array.isArray(c.messages) ? c.messages.length : 0
+              // 仅当前会话自身增加了消息（例如 agent_send 续聊写入新 user/assistant 占位）才读回详情；
+              // 别的 MCP 会话新建、改名或完成都不重载当前对话。
+              if (incomingCount > oldCount) needRefreshCurrent = true
+              continue
             }
+            // 非当前会话不在视图中：原位替换为最新投影，不改变数组长度和当前下标。
+            const pos = chats.value.findIndex((x: any) => String(x?.id || '') === id)
+            if (pos >= 0) chats.value.splice(pos, 1, c)
+          }
+          if (needRefreshCurrent) {
+            await loadChatsFromStorage()
             void nextTick(() => refreshRenderedMermaid())
             return
           }
+          const currentNew = incoming.find((c: any) => c?.mcpOrigin === true && String(c.id) === currentId)
+          if (currentNew && currentChat.value?.mcpOrigin === true) {
+            // 只合并轻量元数据；不替换 messages / executionUnits，避免当前聊天闪一下或丢滚动位置。
+            for (const key of ['title', 'titleAuto', 'titleRefined', 'archived', 'isGenerating', 'online']) {
+              if (Object.prototype.hasOwnProperty.call(currentNew, key)) (currentChat.value as any)[key] = currentNew[key]
+            }
+          }
+          void nextTick(() => refreshRenderedMermaid())
+          return
         }
         await loadChatsFromStorage()
         void nextTick(() => refreshRenderedMermaid())
@@ -8338,10 +8381,11 @@ async function hydrateAllChats(): Promise<void> {
 
 const loadChatsFromStorage = async () => {
   try {
+    const indexInfo = await loadChatIndex()
     // 新 MCP 会话通常插到索引最前面；如果只按数字下标恢复，当前会话会
     // “被换”成刚插入的会话，连续新增多个时就会闪烁。优先按 id 恢复。
+    // 必须在 await 之后再取当前 id：等待期间用户可能刚点了另一个会话。
     const currentIdBeforeReload = String(currentChat.value?.id || '')
-    const indexInfo = await loadChatIndex()
     const loadedChats = (indexInfo.chats || []).map((chat: any) => ({
       ...chat,
       messages: Array.isArray(chat.messages) ? chat.messages : [],
@@ -8646,10 +8690,19 @@ const createNewChat = async (workspace?: string) => {
   saveChats()
 }
 
-const switchChat = async (index: number) => {
+let switchChatSeq = 0
+const switchChat = async (target: number | string) => {
+  const seq = ++switchChatSeq
   currentUploads.value = []
-  
-  if (currentChatIndex.value === index) {
+  // 先把目标解析成稳定 id。MCP 委派会话可能在 await 期间被 unshift 到列表头部；
+  // 此时旧数字下标已经指向另一个会话，按数字继续切换/加水会把用户正在看的会话换走。
+  const targetId = typeof target === 'string'
+    ? target
+    : String(chats.value[target]?.id || '')
+  if (!targetId) return
+  const indexOfTarget = () => chats.value.findIndex((c: any) => String(c?.id || '') === targetId)
+
+  if (String(currentChat.value?.id || '') === targetId) {
     // 已经是当前会话也要重新对齐：从别的模块回到 Home 时消息容器可能刚重建。
     await settleChatScrollToBottom()
     return
@@ -8657,8 +8710,10 @@ const switchChat = async (index: number) => {
 
   // 右侧栏有正在编辑的文件标签：先处理未保存内容（保存 / 不保存 / 取消）。
   // 切聊天会卸载侧栏组件，不拦一下会把编辑器的改动直接丢掉。
-  if (!(await dockConfirmLeave())) return
+  if (!(await dockConfirmLeave()) || seq !== switchChatSeq) return
 
+  let index = indexOfTarget()
+  if (index < 0) return
   // 先把当前栏防抖中的草稿落回旧聊天，再切换索引。
   flushChatDraft()
   currentChatIndex.value = index
@@ -8669,11 +8724,20 @@ const switchChat = async (index: number) => {
   chatHydrating.value = true
   await nextTick()
   try {
-    await hydrateChat(chats.value[index], { window: true })
+    // nextTick 期间可能又有新 MCP 会话插入：再次按 id 找下标，不能用旧 index。
+    index = indexOfTarget()
+    if (index >= 0) await hydrateChat(chats.value[index], { window: true })
   } finally {
     chatHydrating.value = false
   }
-  const openedChat = chats.value[index]
+  if (seq !== switchChatSeq) return
+  // hydrateChat 自身也 await 了磁盘读取：完成后再把当前下标对齐到同一个 id。
+  index = indexOfTarget()
+  if (index >= 0 && String(currentChat.value?.id || '') === targetId && currentChatIndex.value !== index) {
+    currentChatIndex.value = index
+  }
+  if (String(currentChat.value?.id || '') !== targetId) return
+  const openedChat = chats.value.find((c: any) => String(c?.id || '') === targetId)
   if (openedChat?.id) {
     expandedHistory.value = { ...expandedHistory.value, [String(openedChat.id)]: false }
   }
@@ -8690,6 +8754,7 @@ const switchChat = async (index: number) => {
   }
   
   await checkCurrentModelConnection()
+  if (seq !== switchChatSeq) return
   
   // 根据当前聊天的模式初始化
   if (currentChat.value.mode === 'workflow' && currentChat.value.config.workflowPath && currentChat.value.config.workflowData) {
@@ -8698,6 +8763,7 @@ const switchChat = async (index: number) => {
     // 智能体模式（含旧存档技能模式）：切换时加载技能目录供 $技能名 触发
     await loadSkills()
   }
+  if (seq !== switchChatSeq) return
   
   // 清除临时状态
   retrievalStats.value = null
@@ -12553,9 +12619,9 @@ const toggleSidebar = () => {
 watch(isNarrowLayout, (tall) => { showSidebar.value = tall }, { immediate: true })
 
 /** 从整屏聊天列表点开某条对话：细长布局下收起列表，让对话占满整屏 */
-const openChatFromList = (index: number) => {
+const openChatFromList = (chatId: string) => {
   if (isNarrowLayout.value) showSidebar.value = false
-  void switchChat(index)
+  void switchChat(chatId)
 }
 
 // ==================== 分支对话 ====================

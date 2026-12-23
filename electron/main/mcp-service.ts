@@ -20,9 +20,7 @@ import { agentPresetService } from './agent-preset/agent-preset-service'
 import { skillDevService } from './skill-dev/skill-dev-service'
 import { agentMcpService } from './agent-mcp-service'
 import { runWithMcpOwner } from './mcp-owner'
-
-/** 单次 MCP 工具调用默认超时（毫秒）；可由服务配置 timeoutMs 覆盖（设置页可改） */
-const DEFAULT_CALL_TIMEOUT_MS = 60000
+import { normalizeMcpCallTimeoutMs } from '@/shared/mcpTimeout'
 
 /**
  * 内置服务注册表：id → 本地 SDK Server 工厂（新增内置服务只需在此登记）。
@@ -385,8 +383,7 @@ class McpRuntimeService {
     }
     if (!conn) return { success: false, error: '连接不存在' }
     // 单次调用超时：优先服务自定义，否则默认值（避免 MCP 服务无响应时前端无限等待）
-    const cfgTimeout = Number(config?.timeoutMs)
-    const timeoutMs = Number.isFinite(cfgTimeout) && cfgTimeout > 0 ? Math.round(cfgTimeout) : DEFAULT_CALL_TIMEOUT_MS
+    const timeoutMs = normalizeMcpCallTimeoutMs(config?.timeoutMs)
     try {
       // 注意：SDK 的 callTool 签名是 callTool(params, resultSchema?, options?)
       //       第二个参数是 resultSchema（默认 CallToolResultSchema），第三个才是 options

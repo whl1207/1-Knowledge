@@ -1116,7 +1116,7 @@ class AgentImpl implements AgentControl {
     this.settleTodosAtTurnStart()
 
     // 后台任务身份（路线图 2.4）：每个 turn 一个 job，owner = agent id
-    const job = jobRegistry.start('agent', this.id, `Agent turn ${turn}`, { progress: 0, detail: '开始处理' })
+    const job = jobRegistry.start('agent', this.id, `Agent turn ${turn}`, { progress: 0, detail: '开始处理', chatId: this.options.chatId })
     this.jobId = job.id
 
     this.turnController = new AbortController()
@@ -2924,6 +2924,7 @@ class AgentImpl implements AgentControl {
     return {
       agentId: this.id,
       sessionId: this.id,
+      chatId: this.options.chatId,
       scope: this.options.scope,
       // 会话级「当前工作目录」：working_directory 工具可临时切换（仍限制在工作区内）
       cwd: cwdFor({ agentId: this.id, cwd: this.options.cwd }),

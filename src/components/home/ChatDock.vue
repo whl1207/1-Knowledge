@@ -159,7 +159,12 @@
           <slot v-else-if="tab.kind === 'trajectory'" name="trajectory" />
           <slot v-else-if="tab.kind === 'recall'" name="recall" />
           <slot v-else-if="tab.kind === 'subagents'" name="subagents" />
-          <ChatDockJobs v-else-if="tab.kind === 'jobs'" :active="tab.id === activeTabId" />
+          <ChatDockJobs
+            v-else-if="tab.kind === 'jobs'"
+            :active="tab.id === activeTabId"
+            :chat-id="chatId || ''"
+            :owner-ids="jobOwnerIds || []"
+          />
           <ChatDockFiles
             v-else-if="tab.kind === 'files'"
             :active="tab.id === activeTabId"
@@ -248,6 +253,10 @@ const props = defineProps<{
   branchAvailable?: boolean
   /** 当前聊天是否明确不使用工作区（文件树不再回落全局默认） */
   noWorkspace?: boolean
+  /** 当前聊天 id：后台任务只展示归属本聊天的记录 */
+  chatId?: string
+  /** 兼容旧任务的 owner 归属键（agentSessionId；集群运行时可含 swarm） */
+  jobOwnerIds?: string[]
   zh: boolean
 }>()
 

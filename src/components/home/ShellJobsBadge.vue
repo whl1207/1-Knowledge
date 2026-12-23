@@ -45,11 +45,15 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { usestore } from '@/store'
 import { getPlatform } from '@/platform'
+import { filterJobsForChat } from '@/shared/jobScope'
 import type { ShellJobUi } from '@/platform/contract'
 
 const store = usestore()
 const zh = computed(() => store.locales === 'zh')
-const jobs = ref<ShellJobUi[]>([])
+const props = defineProps<{ chatId?: string; ownerIds?: string[] }>()
+const allJobs = ref<ShellJobUi[]>([])
+/** 顶栏位于当前聊天里：只展示归属当前聊天的后台命令，别会话的命令不能串进来 */
+const jobs = computed(() => filterJobsForChat(allJobs.value, { chatId: props.chatId, ownerIds: props.ownerIds }))
 const open = ref(false)
 const rootRef = ref<HTMLElement | null>(null)
 const panelRef = ref<HTMLElement | null>(null)
@@ -88,7 +92,7 @@ async function refresh(): Promise<void> {
   busy = true
   try {
     const res = await getPlatform().app.listShellJobs()
-    if (res?.ok) jobs.value = Array.isArray(res.jobs) ? res.jobs : []
+    if (res?.ok) allJobs.value = Array.isArray(res.jobs) ? res.jobs : []
   } catch {
     /* 平台不支持（网页 / 安卓）：静默 */
   } finally {

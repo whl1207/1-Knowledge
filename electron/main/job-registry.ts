@@ -22,6 +22,8 @@ export interface JobInfo {
   id: string
   kind: JobKind
   owner: string
+  /** 归属 Home 聊天 id（新任务写入；旧任务/渲染层直接注册可能没有） */
+  chatId?: string
   title: string
   status: JobStatus
   /** 进度 0..100（null = 无确定进度） */
@@ -49,7 +51,7 @@ class JobRegistry {
   private ownerCancelHooks = new Map<string, Set<() => void>>()
 
   /** 创建任务；返回 job 信息（已广播 job/start）。 */
-  start(kind: JobKind, owner: string, title: string, opts?: { progress?: number | null; detail?: string }): JobInfo {
+  start(kind: JobKind, owner: string, title: string, opts?: { progress?: number | null; detail?: string; chatId?: string }): JobInfo {
     const n = (this.counters.get(kind) ?? 0) + 1
     this.counters.set(kind, n)
     const id = `${kind}-${n}`
@@ -57,6 +59,7 @@ class JobRegistry {
       id,
       kind,
       owner,
+      chatId: opts?.chatId,
       title,
       status: 'running',
       progress: opts?.progress ?? null,

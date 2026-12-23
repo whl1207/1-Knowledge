@@ -7,6 +7,17 @@
 
 ---
 
+## 2026-12-24
+
+### Fixed
+
+- **Long MCP calls**: `mcp_call` and workflow MCP nodes now follow each service's configured call timeout instead of a fixed 120 seconds, so long PostgreSQL queries and similar calls are no longer cut short.
+- **PostgreSQL query timeout**: raised the statement timeout limit to one hour; changed timeouts now take effect after reconnecting instead of keeping the old connection setting.
+- **Background job session isolation**: the Jobs panel, header command badge and automatic Jobs-tab expansion now show only jobs from the current chat, so shell and subagent jobs from other chats no longer appear.
+- **MCP-delegated chat switching**: incoming MCP chats leave the currently open chat, its content and scroll position untouched, with no full refresh or automatic jump to the new chat.
+
+---
+
 ## 2026-12-20
 
 ### Improved

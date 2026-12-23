@@ -15,7 +15,7 @@
       <div v-if="!visibleJobs.length" class="cdj-empty">
         <i class="fa fa-inbox"></i>
         <span>{{ zh ? '暂无后台任务' : 'No background jobs' }}</span>
-        <span class="cdj-empty-hint">{{ zh ? 'shell / 子代理 / 知识库构建等长任务会显示在这里' : 'Long shell / subagent / KB tasks appear here' }}</span>
+        <span class="cdj-empty-hint">{{ zh ? '当前会话的 shell / 子代理等长任务会显示在这里' : 'Shell / subagent jobs from this conversation appear here' }}</span>
       </div>
 
       <div v-for="job in visibleJobs" :key="job.id" class="cdj-job" :class="job.status">
@@ -42,12 +42,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { usestore } from '@/store'
 import { getPlatform } from '@/platform'
 import { aikmDsh } from '@/lib/aikmIpc'
+import { filterJobsForChat } from '@/shared/jobScope'
 import type { ShellJobUi } from '@/platform/contract'
 
 interface JobInfo {
   id: string
   kind: string
   owner?: string
+  chatId?: string
   title: string
   status: string
   progress?: number | null
@@ -58,7 +60,7 @@ interface JobInfo {
   updatedAt?: number
 }
 
-const props = defineProps<{ active?: boolean }>()
+const props = defineProps<{ active?: boolean; chatId?: string; ownerIds?: string[] }>()
 const store = usestore()
 const zh = computed(() => store.locales === 'zh')
 const jobs = ref<JobInfo[]>([])
@@ -67,8 +69,10 @@ const busy = ref(false)
 let timer: ReturnType<typeof setInterval> | null = null
 let unsub: (() => void) | null = null
 
-const visibleJobs = computed(() => jobs.value
-  .filter(j => j.kind !== 'agent')
+const visibleJobs = computed(() => filterJobsForChat(
+  jobs.value.filter(j => j.kind !== 'agent'),
+  { chatId: props.chatId, ownerIds: props.ownerIds },
+)
   .sort((a, b) => {
     const rank = (s: string) => s === 'running' ? 0 : s === 'error' ? 1 : 2
     return rank(a.status) - rank(b.status) || (b.updatedAt || 0) - (a.updatedAt || 0)

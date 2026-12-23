@@ -24,11 +24,13 @@ export const mcpToolExecutor: WorkflowNodeExecutor = {
       const configured = (ctx.store?.mcpServers ?? []).find((item: any) => item?.id === serverId)
       if (!configured) throw new Error('引用的 MCP 服务不存在，请在设置里检查')
       serverConfig = {
+        ...configured,
         transport: configured.transport ?? 'stdio',
         command: configured.command,
         args: configured.args,
         env: configured.env,
         server_url: configured.serverUrl ?? configured.server_url,
+        timeoutMs: configured.timeoutMs,
       }
       serverId = configured.id
       ctx.log('info', `使用设置中的 MCP 服务：${configured.name || configured.id}`)

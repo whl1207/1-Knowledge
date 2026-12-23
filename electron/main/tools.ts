@@ -50,6 +50,7 @@ import { isBotChallengePage, extractDoiFromUrl, fetchDoiViaCrossref } from '@/sh
 import { htmlToMarkdown } from '@/shared/htmlToMarkdown'
 import { computeEditDiff, makeEditDiffPreview, countTextLines, EDIT_DIFF_MAX_CHARS, type EditDiffFilePreview } from '@/shared/editDiff'
 import { toolResultBudgetForWindow } from '@/shared/toolResultBudget'
+import { maxMcpGuardTimeoutMs } from '@/shared/mcpTimeout'
 import {
   runDeepSeekSearchApi,
   runDeepSeekFetchApi,
@@ -1587,6 +1588,8 @@ interface ShellJob {
   promoted: boolean
   /** 归属 agent / 会话，用于停止 agent 时一并终止命令 */
   owner: string
+  /** 归属 Home 聊天 id（用于后台任务面板按当前会话隔离） */
+  chatId?: string
 }
 
 const shellJobs = new Map<string, ShellJob>()
@@ -1597,6 +1600,8 @@ export function listShellJobsForUi(): Array<{
   command: string
   description: string
   cwd: string
+  owner: string
+  chatId?: string
   status: 'running' | 'completed' | 'error'
   exitCode?: number
   signal?: string
@@ -1610,6 +1615,8 @@ export function listShellJobsForUi(): Array<{
       command: job.command,
       description: job.description,
       cwd: job.cwd,
+      owner: job.owner,
+      ...(job.chatId ? { chatId: job.chatId } : {}),
       status: job.finished ? (job.error ? 'error' : 'completed') : 'running',
       exitCode: job.exitCode,
       signal: job.signal,
@@ -1647,6 +1654,7 @@ function registerShellJob(opts: {
   err: ShellOutputRing
   promoted: boolean
   owner: string
+  chatId?: string
 }): ShellJob | null {
   // 到上限时先淘汰已结束的任务（它们的输出仍可再读一次，但不再占并发）
   if (shellJobs.size >= SHELL_MAX_LIVE_JOBS) {
@@ -1656,7 +1664,7 @@ function registerShellJob(opts: {
   }
   if (shellJobs.size >= SHELL_MAX_LIVE_JOBS) return null
   const title = opts.description || opts.command.slice(0, 80)
-  const info = jobRegistry.start('shell', opts.owner, title, { detail: opts.command.slice(0, 200) })
+  const info = jobRegistry.start('shell', opts.owner, title, { detail: opts.command.slice(0, 200), chatId: opts.chatId })
   const job: ShellJob = {
     id: info.id,
     command: opts.command,
@@ -1669,6 +1677,7 @@ function registerShellJob(opts: {
     finished: false,
     promoted: opts.promoted,
     owner: opts.owner,
+    chatId: opts.chatId,
   }
   shellJobs.set(info.id, job)
   // owner（agent）取消时真正杀掉进程树，而不是只把 UI 的 job 标记取消。
@@ -1836,6 +1845,7 @@ async function runShell(input: any, ctx: ToolExecutionContext): Promise<ToolResu
   const description = String(input?.description ?? '').trim()
   const sessionId = String(ctx.sessionId || ctx.agentId || 'shell')
   const owner = String(ctx.agentId || ctx.sessionId || 'shell')
+  const ownerChatId = ctx.chatId ? String(ctx.chatId) : undefined
   const runOpts = { cwd, shellKind: kindRes.kind, sessionId }
 
   // ---- 后台模式：立即返回 job id ----
@@ -1844,7 +1854,7 @@ async function runShell(input: any, ctx: ToolExecutionContext): Promise<ToolResu
     const err = new ShellOutputRing()
     const run = startShell(command, runOpts)
     run.onOutput((stream, text) => (stream === 'stdout' ? out : err).push(text))
-    const job = registerShellJob({ command, description, cwd, run, out, err, promoted: false, owner })
+    const job = registerShellJob({ command, description, cwd, run, out, err, promoted: false, owner, chatId: ownerChatId })
     if (!job) {
       run.killTree()
       return { ok: false, code: 'SHELL_FAILED', error: `后台 shell 任务已达上限（${SHELL_MAX_LIVE_JOBS} 个）：请先 job_kill 结束旧任务，或改前台执行。` }
@@ -1901,7 +1911,7 @@ async function runShell(input: any, ctx: ToolExecutionContext): Promise<ToolResu
   }
 
   // 超时：把它交给后台任务继续跑（DSH 的 promoteOnTimeout）
-  const job = registerShellJob({ command, description, cwd, run, out, err, promoted: true, owner })
+  const job = registerShellJob({ command, description, cwd, run, out, err, promoted: true, owner, chatId: ownerChatId })
   const so_far_out = out.consume()
   const so_far_err = err.consume()
   const partial = renderShellText({ stdout: so_far_out.text, stderr: so_far_err.text })
@@ -3637,6 +3647,27 @@ function missingRequiredArgs(schema: any, args: Record<string, any>): string[] {
   return required.filter((k) => !SESSION_ARG_RE.test(normArgKey(k)) && !have.has(normArgKey(k)))
 }
 
+/**
+ * mcp_call 的外层保护性超时：读本次传入的 config 与上下文中所有 MCP 服务配置，
+ * 取最大 timeoutMs 再加少量余量。真正的单次超时仍由 mcpService.callTool 按所选服务执行。
+ *
+ * 背景：这里以前由 CORE_TOOL_TIMEOUTS 写死 120 秒，导致服务页配置的更长调用（如
+ * PostgreSQL 大查询）永远到不了 MCP 层就被工具注册表砍掉。mcp_call 的超时现在
+ * 随服务配置走，静态 120 秒已移除。
+ */
+function mcpCallGuardTimeoutMs(input: any, ctx: ToolExecutionContext): number {
+  const configs: unknown[] = []
+  let ownConfig = input?.config
+  if (typeof ownConfig === 'string') {
+    try { ownConfig = JSON.parse(ownConfig) } catch { ownConfig = undefined }
+  }
+  if (ownConfig) configs.push(ownConfig)
+  const ctxConfigs = (ctx as any).mcpServerConfigs
+  if (Array.isArray(ctxConfigs)) configs.push(...ctxConfigs)
+  else if ((ctx as any).mcpServerConfig) configs.push((ctx as any).mcpServerConfig)
+  return maxMcpGuardTimeoutMs(configs)
+}
+
 async function mcpCall(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
   const ctxServerIds: string[] = (ctx as any).mcpServerIds || ((ctx as any).mcpServerId ? [(ctx as any).mcpServerId] : [])
   // LLM 常把 tool/serverId 误放进 args 内层（或用 toolName 命名）——多层级兜底
@@ -4163,7 +4194,7 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
 
   // ---- 后台模式：登记 job 后立即返回，父 Agent 继续干活 ----
   if (background) {
-    const job = jobRegistry.start('subagent', parentId, label, { progress: null, detail: '后台子代理运行中' })
+    const job = jobRegistry.start('subagent', parentId, label, { progress: null, detail: '后台子代理运行中', chatId: (ctx as any).chatId ? String((ctx as any).chatId) : undefined })
     subagentJobs.set(job.id, { childId: child.id, label, owner: parentId, startedAt: Date.now() })
     void (async () => {
       try {
@@ -5370,6 +5401,7 @@ export function registerCoreTools(): void {
   )
     toolRegistry.register(
       defineTool('mcp_call', '通过 MCP 服务调用外部工具或控制装备。需要指定 tool 和 args；若 Agent 预设已配置 MCP 服务，可省略 serverId。', mcpCall, {
+        getTimeoutMs: mcpCallGuardTimeoutMs,
         inputSchema: {
           type: 'object',
           properties: {
@@ -5432,7 +5464,6 @@ export function registerCoreTools(): void {
     update_goal: 15_000,
     update_todo: 15_000,
     report_run: 15_000,
-    mcp_call: 120_000,
     web_search: 90_000,
     web_fetch: 90_000,
   }

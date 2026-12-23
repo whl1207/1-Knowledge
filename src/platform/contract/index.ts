@@ -470,6 +470,10 @@ export interface ShellJobUi {
   command: string
   description: string
   cwd: string
+  /** 归属 agent id（旧主进程可能不返回） */
+  owner?: string
+  /** 归属 Home 聊天 id（新主进程返回；用于当前会话隔离） */
+  chatId?: string
   status: 'running' | 'completed' | 'error'
   exitCode?: number
   signal?: string
