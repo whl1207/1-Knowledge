@@ -40,6 +40,9 @@ export const SKILL_AGENT_DEFAULT_TOOLS = [
   'glob',
   'working_directory',
   'run_code',
+  'cua_run_code',
+  'cua_get_api_reference',
+  'cua_reset',
   'shell',
   'kb_search',
   'kb_search_keyword',
@@ -103,7 +106,7 @@ export function buildSkillSystemPrompt(
   if (toolEnabled(tools, 'ask_user')) {
     usageLines.push('- 需要用户补充信息时用 ask_user 提问（不要直接输出问题）：能穷举选项就用 questions + options（可 multi_select 多选、推荐项放第一位并加 "(Recommended)"），一次可问多题，每题都留了自定义回答位。')
   }
-  usageLines.push('- 需要引用本地资料时用 read_file / search_files / kb_search（语义，嵌入不可用会自动退回关键词）/ kb_search_keyword（纯关键词，适合精确术语、编号、型号）；需要执行代码时用 run_code；需要跑 Python / 构建命令时用 shell；需要联网时用 web_search + web_fetch。')
+  usageLines.push('- 需要引用本地资料时用 read_file / search_files / kb_search（语义，嵌入不可用会自动退回关键词）/ kb_search_keyword（纯关键词，适合精确术语、编号、型号）；需要执行代码时用 run_code；需要跑 Python / 构建命令时用 shell；需要联网时用 web_search + web_fetch；需要操作桌面应用（Windows / Linux X11·XWayland）时用 cua_run_code（先 cua_get_api_reference，截图经 inspect 输出）。')
   usageLines.push('- read_file 返回带行号的内容，offset / limit 都是**行**：末尾写「本次第 a-b 行 / 共 T 行」，没读完就用 offset=下一行 继续读，直到看到「已读到文件末尾」才算读完（读长文档 / 大文件时必须续读）。')
   // 资源提示（借鉴 DSH "资源按需加载、结果不枚举技能目录"）：不把全部文件路径
   // 注入上下文（超大型技能可达上万文件，会导致推理被截断），只给技能目录 +
@@ -251,6 +254,7 @@ if (toolEnabled(tools, 'read_image')) toolList.push('   - read_image：把本地
   if (toolEnabled(tools, 'search_files')) toolList.push('   - search_files：按文本搜索文件内容（默认大小写敏感，可 regex / filePattern）')
   if (toolEnabled(tools, 'glob')) toolList.push('   - glob：按路径 / 文件名查找文件（*.md 找任意目录、src/**/*.ts 限定目录；结果按修改时间倒序）')
   if (toolEnabled(tools, 'run_code')) toolList.push('   - run_code：执行代码片段（处理数据、计算、批量文件操作等）')
+  if (toolEnabled(tools, 'cua_run_code')) toolList.push('   - cua_run_code：通过受限 cua 程序操作 Windows / Linux 桌面应用（需应用授权；先 cua_get_api_reference，截图经 inspect 输出）')
   if (toolEnabled(tools, 'shell')) toolList.push('   - shell：执行 shell 命令（可运行 Python / 构建 / 测试）')
   if (toolEnabled(tools, 'kb_search')) toolList.push('   - kb_search：语义检索本地知识库（嵌入模型优先；不可用时自动退回关键词）')
   if (toolEnabled(tools, 'kb_search_keyword')) toolList.push('   - kb_search_keyword：纯本地关键词/BM25检索（不调用嵌入模型，适合精确术语/编号/型号）')
@@ -353,6 +357,7 @@ if (toolEnabled(tools, 'read_image')) toolList.push('   - read_image：把本地
   if (toolEnabled(tools, 'search_files')) toolList.push('   - search_files：按文本搜索文件内容（默认大小写敏感，可 regex / filePattern）')
   if (toolEnabled(tools, 'glob')) toolList.push('   - glob：按路径 / 文件名查找文件（*.md 找任意目录、src/**/*.ts 限定目录；结果按修改时间倒序）')
   if (toolEnabled(tools, 'run_code')) toolList.push('   - run_code：执行代码片段（处理数据、计算、批量文件操作等）')
+  if (toolEnabled(tools, 'cua_run_code')) toolList.push('   - cua_run_code：通过受限 cua 程序操作 Windows / Linux 桌面应用（需应用授权；先 cua_get_api_reference，截图经 inspect 输出）')
   if (toolEnabled(tools, 'shell')) toolList.push('   - shell：执行 shell 命令（可运行 Python / 构建 / 测试）')
   if (toolEnabled(tools, 'kb_search')) toolList.push('   - kb_search：语义检索本地知识库（嵌入模型优先；不可用时自动退回关键词）')
   if (toolEnabled(tools, 'kb_search_keyword')) toolList.push('   - kb_search_keyword：纯本地关键词/BM25检索（不调用嵌入模型，适合精确术语/编号/型号）')

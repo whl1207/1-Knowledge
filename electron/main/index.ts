@@ -53,6 +53,7 @@ import { flowAwareExt } from './file-ext'
 import { mcpService } from './mcp-service'
 import { mcpExposeServer, MCP_EXPOSE_PORT } from './mcp-expose'
 import { browserAgentService } from './browser-agent'
+import { cuaService } from './cua-service'
 import { importChromiumLogins } from './browser/chrome-import'
 import {
   registerOfficeHostIpc,
@@ -199,6 +200,10 @@ if (release().startsWith('6.1')) app.disableHardwareAcceleration()
 // 对用户没有意义，却会在每次启动时刷一行；需要排查看 `AIKM_VERBOSE=1`（此时不限制 Chromium 日志级别）。
 // 注意必须在 app ready 之前设置。
 if (!isVerbose()) app.commandLine.appendSwitch('log-level', '3')
+
+// 电脑操作用 UI Automation 读取 AI-KM 自身窗口时需要 Chromium 暴露完整无障碍树。
+// 开启后其它应用读取本应用的 AX 树也可用；它只影响可访问性元数据，不授予任何系统输入能力。
+app.commandLine.appendSwitch('force-renderer-accessibility')
 
 // Set application name for Windows 10+ notifications
 if (process.platform === 'win32') app.setAppUserModelId(app.getName())
@@ -727,6 +732,7 @@ app.on('activate', () => {
 
 app.on('will-quit', () => {
   trayService.destroyTray()
+  try { cuaService.dispose() } catch (e) { console.warn('[cua] dispose failed', e) }
   browserAgentService.dispose()
   disposeOfficeViews()
   postgresService.closeAll().catch((err) => console.error('[pg-mcp] close error', err))

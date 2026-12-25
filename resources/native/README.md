@@ -41,3 +41,32 @@ Remove-Item -Recurse -Force $dir
 
 打包后只认 `<resources>/native/xlsx-sidecar[.exe]`（见 `electron-builder.json5` 的 `extraResources`），
 因此发布前务必先执行 `npm run office:build:native`。
+
+## 电脑操作 Helper（Windows / Linux）
+
+### Windows
+`cua-win-x64.exe` 是电脑操作的独立原生进程（UIA、窗口截图、窗口定向/系统输入），源码在
+`native/cua-windows/CuaHelper.cs`。它用 Windows 自带的 .NET Framework `csc.exe` 编译，不依赖
+.NET SDK；执行 `node scripts/build-cua-helper.mjs` 重新生成，`npm run dev` / `start` / Windows
+打包脚本会自动先编译。
+
+该文件与 `xlsx-sidecar` 一样不入库，但经上面的 `extraResources` 随安装包分发到
+`<resources>/native/cua-win-x64.exe`。
+
+### Linux
+`cua-linux-helper.py` 是跨平台构建脚本从 `native/cua-linux/cua_linux_helper.py` 复制生成的
+Linux Helper（不需要编译），经 `extraResources` 随 Linux 安装包分发。运行时需要系统自带的
+`python3`、`libX11.so.6` 和 `libXtst.so.6`；`npm run dev` / `start` / `build-linux` 会先执行
+`scripts/build-cua-helper.mjs` 并做 Python 语法检查。
+
+- 支持 **X11 会话和 Wayland 会话下的 XWayland 窗口**（`DISPLAY` 指向 X11/XWayland）。
+- AT-SPI2 无障碍（可选，但推荐）：Ubuntu/Debian 安装 `python3-gi`、`gir1.2-atspi-2.0`，
+  并确保桌面无障碍桥已启用；缺失时仍可用截图和坐标输入，但 `getAccessibilityTree` /
+  `invoke` / `setValue` 返回 `AX_UNAVAILABLE`。
+- 坐标点击、拖动、滚轮、按键和 `typeText` 在 Linux 上统一走 XTest 系统输入。右侧「电脑操作」
+  的「允许键鼠请求」默认开启，但只允许模型发起请求；本会话第一次真实键鼠操作会在对话中请求授权，
+  同意后 AI-KM 自动激活目标窗口并执行，重启/新会话后重新审批。`invoke` / `setValue` 走 AT-SPI，不需要该授权。
+- 非 ASCII 文本输入复用 `xdotool`（X11/XWayland）或 `wtype`（Wayland）完成；缺少时返回
+  `TEXT_INPUT_UNAVAILABLE`，仍可用 AT-SPI `setValue` 写入。
+- 纯 Wayland 原生窗口不允许任意枚举/按窗口截图，因此不在支持范围；这类会话只能操作
+  XWayland 应用。受支持的 Linux 系统需能执行 `python3`；可用 `AIKM_CUA_PYTHON` 覆盖解释器路径。

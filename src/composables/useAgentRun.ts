@@ -1207,6 +1207,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       }
     }
     if (meta?.approvalPolicy) options.approvalPolicy = meta.approvalPolicy
+    if (meta?.scheduleId) options.unattended = true
     return await startAgentSessionInChat(options, withFileAttachments(userInput, fileAttachments), images, chat, !!meta?.isolatedInput)
   }
 
@@ -1403,6 +1404,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       disabledSkills: store.disabledSkills || [],
     }
     if (meta?.approvalPolicy) options.approvalPolicy = meta.approvalPolicy
+    if (meta?.scheduleId) options.unattended = true
     return await startAgentSessionInChat(options, withFileAttachments(msgContent, fileAttachments), images, chat, !!meta?.isolatedInput)
   }
 

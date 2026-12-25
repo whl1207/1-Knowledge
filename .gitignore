@@ -66,6 +66,7 @@ scripts/*
 !scripts/fetch-office-vendor.mjs
 !scripts/build-office.mjs
 !scripts/office-vendor.lock.json
+!scripts/build-cua-helper.mjs
 
 # 临时脚本 / 实验产物（下划线开头，随手写的排查脚本）
 _*.mjs

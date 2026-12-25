@@ -1894,6 +1894,9 @@
       <template #subagents>
         <ChatDockSubagents :agent-id="currentChat.agentSessionId || ''" :zh="store.locales == 'zh'" />
       </template>
+      <template #cua>
+        <ChatDockCua :root-id="currentChat.agentSessionId || ''" :zh="store.locales == 'zh'" />
+      </template>
     </ChatDock>
       </div>
     </Transition>
@@ -2075,6 +2078,7 @@ import ChatDock from '@/components/home/ChatDock.vue'
 import ChatDockTrajectory from '@/components/home/ChatDockTrajectory.vue'
 import ChatDockRecall from '@/components/home/ChatDockRecall.vue'
 import ChatDockSubagents from '@/components/home/ChatDockSubagents.vue'
+import ChatDockCua from '@/components/home/ChatDockCua.vue'
 import ShellJobsBadge from '@/components/home/ShellJobsBadge.vue'
 // PTC（Code Mode）：run_code 输出解析（返回值 / console 日志 / 程序内调用的工具）
 import { extractPtcRunOutput, formatPtcValue, type PtcRunOutput } from '@/lib/agent/ptc'

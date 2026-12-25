@@ -132,6 +132,8 @@ export interface AgentOptions {
   sandboxMode?: 'safe' | 'workspace' | 'trusted' | 'read-only' | 'workspace-write' | 'danger-full-access'
   /** 本次运行的审批策略：ask=敏感操作询问用户；never=拒绝一切需要审批的操作（无人值守/子代理） */
   approvalPolicy?: 'ask' | 'never'
+  /** 定时任务等无人值守运行：电脑操作不能弹应用授权，但交互式 never 预设仍可独立请求应用同意 */
+  unattended?: boolean
   /** 子代理树根的 agent/session id（根代理创建子代理时写入子代理 options；不持久化到普通聊天） */
   subagentRootId?: string
   /**

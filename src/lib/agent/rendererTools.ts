@@ -98,6 +98,9 @@ const HOST_ONLY_HINTS: Record<string, string> = {
   mcp_call: 'MCP 调用需要桌面端或主机',
   skill: '技能库需要桌面端（技能在文件系统里，手机端请改用 read_file 直接读技能目录）',
   run_code: '代码模式（PTC）需要桌面端的工具注册表',
+  cua_run_code: '电脑操作需要桌面端原生 Helper（Windows / Linux 桌面版）',
+  cua_get_api_reference: '电脑操作需要桌面端原生 Helper（Windows / Linux 桌面版）',
+  cua_reset: '电脑操作需要桌面端原生 Helper（Windows / Linux 桌面版）',
 }
 
 /** 未支持工具的说明（供循环回给模型，指导它换写法） */

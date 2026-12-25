@@ -98,6 +98,7 @@ import {
   type LiteralMatch,
 } from '@/shared/literalEdit'
 import { RUN_CODE_DESCRIPTION, RUN_CODE_INPUT_SCHEMA, runCodeHandler } from './code-sdk'
+import { CUA_TOOL_DESCRIPTION, cuaRunCodeHandler, cuaGetApiReferenceHandler, cuaResetHandler } from './cua-runtime'
 import { excludeFromAppZoom } from './window-zoom'
 import { registerTeamTools } from './team-tools'
 import {
@@ -3991,7 +3992,7 @@ function resolveChildTools(input: any, ctx: ToolExecutionContext): string[] {
     // 父级 = 全部工具：按该作用域可见的工具清单物化（等价继承，且能去掉 run_subagent）
     return toolRegistry.list(ctx.scope).map((d) => String(d.name)).filter((t) => t !== 'run_subagent')
   }
-  return ['read_file', 'write_file', 'replace_in_file', 'multi_replace', 'list_dir', 'search_files', 'run_code', 'kb_search', 'kb_search_keyword', 'web_search', 'web_fetch', 'ask_user', 'update_plan', 'update_todo']
+  return ['read_file', 'write_file', 'replace_in_file', 'multi_replace', 'list_dir', 'search_files', 'run_code', 'cua_run_code', 'cua_get_api_reference', 'cua_reset', 'kb_search', 'kb_search_keyword', 'web_search', 'web_fetch', 'ask_user', 'update_plan', 'update_todo']
 }
 
 /** 子代理默认系统提示（无 systemPrompt / member 时用） */
@@ -5596,6 +5597,31 @@ export function registerCoreTools(): void {
     }),
   )
 
+  // Computer Use（Windows）：模型只写受限程序经 cua 对象驱动；原生系统调用在独立 Helper。
+  toolRegistry.register(
+    defineTool('cua_get_api_reference', '返回电脑操作 cua API 的完整参考。开始电脑操作任务前先调用一次；程序失败遇到未知方法时也重新调用。', cuaGetApiReferenceHandler, {
+      inputSchema: { type: 'object', properties: {} },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('cua_run_code', CUA_TOOL_DESCRIPTION, cuaRunCodeHandler, {
+      inputSchema: {
+        type: 'object',
+        properties: {
+          code: { type: 'string', description: 'async TypeScript 函数体；使用全局 cua 对象（await cua.getApp(...) 等）与 inspect(...) 输出。不能 require/import 任意 Node 模块。' },
+          description: { type: 'string', description: '程序所做内容的简短摘要' },
+          timeoutMs: { type: 'number', description: '可选：本次程序超时毫秒（默认 180000，最大 600000）' },
+        },
+        required: ['code', 'description'],
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('cua_reset', '清空电脑操作的程序作用域/无障碍快照/窗口坐标缓存；保留应用授权与系统键鼠设置。环境不可用或要丢弃临时句柄时调用。', cuaResetHandler, {
+      inputSchema: { type: 'object', properties: {} },
+    }),
+  )
+
   toolRegistry.register(
     defineTool('web_search', '搜索互联网获取信息（返回标题/链接/摘要列表），搜索源可在设置页「工具 → 搜索」中配置。搜索后请挑选相关链接用 web_fetch 读取具体页面内容，仅凭摘要不足以完成任务。', webSearch, {
       inputSchema: {
@@ -5632,6 +5658,9 @@ export function registerCoreTools(): void {
     job_kill: 30_000,
     kb_search: 60_000,
     kb_search_keyword: 30_000,
+    cua_get_api_reference: 15_000,
+    cua_run_code: 620_000,
+    cua_reset: 30_000,
     skill: 30_000,
     export_word: 120_000,
     update_plan: 15_000,

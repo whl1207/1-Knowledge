@@ -3036,6 +3036,7 @@ class AgentImpl implements AgentControl {
         swarmChain: (this.options as any)?.swarmChain,
         subagentRootId: (this.options as any)?.subagentRootId || this.id,
         approvalPolicy: (this.options as any)?.approvalPolicy || 'ask',
+        unattended: (this.options as any)?.unattended === true,
       signal: this.turnController?.signal,
       sandboxMode: (this.options as any).sandboxMode,
       // 技能管理中关闭的技能（skill 工具加载时校验）

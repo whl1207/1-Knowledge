@@ -283,7 +283,7 @@ export function runChatDockSelfTest(): ChatDockCase[] {
     add('分支标签：空白页选分支 → 复用已有，空白页消失', merged.tabs.length === b2.tabs.length && activeDockTab(merged)?.kind === 'branch')
 
     const branchKinds = DOCK_TAB_KINDS.join(',')
-    add('类型：新标签页可选类型包含分支、待办、计划、轨迹、后台任务、知识召回与子智能体', branchKinds === 'files,terminal,browser,branch,todos,plan,trajectory,jobs,recall,subagents', branchKinds)
+    add('类型：新标签页可选类型包含分支、待办、计划、轨迹、后台任务、知识召回、子智能体与电脑操作', branchKinds === 'files,terminal,browser,branch,todos,plan,trajectory,jobs,recall,subagents,cua', branchKinds)
   add('子智能体：是单例标签，重复添加只切到已有标签', (() => {
     const first = addDockTab(defaultDockState(), 'subagents', 9301)
     const second = addDockTab(first, 'subagents', 9302)

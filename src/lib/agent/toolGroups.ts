@@ -65,6 +65,13 @@ export const TOOL_GROUPS: readonly ToolGroupDef[] = [
     tools: ['run_code', 'shell'],
   },
   {
+    id: 'computer',
+    labelZh: '电脑操作',
+    labelEn: 'Computer Use',
+    icon: 'fa-desktop',
+    tools: ['cua_run_code', 'cua_get_api_reference', 'cua_reset'],
+  },
+  {
     id: 'knowledge',
     labelZh: '知识与技能',
     labelEn: 'Knowledge & Skills',

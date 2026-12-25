@@ -31,6 +31,7 @@ import { startAgentPresetWatch, stopAgentPresetWatch } from './agent-preset-watc
 import { syncAgentMcpPresets, getAgentMcpLimits, setAgentMcpLimits, setAgentMcpFocus, getAgentMcpSnapshot, getAgentMcpStatusTable } from './agent-mcp-service'
 import { recordTiming } from './timing-log'
 import * as schedule from './schedule-service'
+import { cuaService } from './cua-service'
 import { closeCachedKbVectorStore, isVectorStoreAvailable, kbdbPathFor, openCachedKbVectorStore, vectorStoreAvailability } from './kb-vector-store'
 import { streamSlimLegacyKb } from './kb-stream-slim'
 import { getSubagentCatalog, resumeSubagentForParent, closeSubagentForParent, disposeSubagentsForOwner } from './tools'
@@ -297,6 +298,13 @@ registerIpc('agentMcp:status', () => getAgentMcpStatusTable())
   registerIpc('schedule:reportExecution', (payload) => schedule.reportExecution(payload))
   registerIpc('schedule:deleteInactive', () => schedule.deleteInactive())
   registerIpc('schedule:chatDisposed', (payload) => schedule.disposeForChat(String(payload?.chatId || '')))
+  // ---------------- cua:*（电脑操作：授权、状态与右侧面板控制） ----------------
+  cuaService.setBroadcast(sendToAll)
+  registerIpc('cua:state', (payload) => cuaService.getState(String(payload?.rootId || '')))
+  registerIpc('cua:revokeApp', (payload) => cuaService.revokeApp(String(payload?.rootId || ''), String(payload?.appId || '')))
+  registerIpc('cua:setSystemInput', (payload) => cuaService.setSystemInputAllowed(payload?.allowed === true))
+  registerIpc('cua:pause', (payload) => { cuaService.setPaused(String(payload?.rootId || ''), true); return { paused: true } })
+  registerIpc('cua:resume', (payload) => { cuaService.setPaused(String(payload?.rootId || ''), false); return { paused: false } })
   /** 读外部会话的全部事件（首页导入记录用） */
   registerIpc('sessionLog:agentEvents', (payload) => {
     const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : ''

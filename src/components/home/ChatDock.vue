@@ -159,6 +159,7 @@
           <slot v-else-if="tab.kind === 'trajectory'" name="trajectory" />
           <slot v-else-if="tab.kind === 'recall'" name="recall" />
           <slot v-else-if="tab.kind === 'subagents'" name="subagents" />
+          <slot v-else-if="tab.kind === 'cua'" name="cua" />
           <ChatDockJobs
             v-else-if="tab.kind === 'jobs'"
             :active="tab.id === activeTabId"
@@ -305,6 +306,7 @@ function kindIcon(kind: ChatDockTabKind): string {
   if (kind === 'jobs') return 'fa-tasks'
   if (kind === 'recall') return 'fa-book'
   if (kind === 'subagents') return 'fa-sitemap'
+  if (kind === 'cua') return 'fa-desktop'
   if (kind === 'new') return 'fa-plus'
   if (kind === 'file') return 'fa-file-text-o'
   return 'fa-folder-open-o'
@@ -319,6 +321,7 @@ function kindLabel(kind: ChatDockTabKind): string {
   if (kind === 'jobs') return props.zh ? '后台任务' : 'Jobs'
   if (kind === 'recall') return props.zh ? '知识召回' : 'Recall'
   if (kind === 'subagents') return props.zh ? '子智能体' : 'Subagents'
+  if (kind === 'cua') return props.zh ? '电脑操作' : 'Computer Use'
   if (kind === 'new') return props.zh ? '新标签页' : 'New tab'
   return props.zh ? '工作区' : 'Workspace'
 }
@@ -369,6 +372,11 @@ function kindHint(kind: ChatDockTabKind): string {
       ? '子智能体：查看本轮父会话派生的子智能体树、运行状态与最近产出，可继续追问或关闭'
       : 'Subagents: inspect the child-agent tree, status and latest output; continue or close a child'
   }
+  if (kind === 'cua') {
+    return props.zh
+      ? '电脑操作：查看当前会话的桌面应用授权、键鼠请求开关、运行状态与最近操作，可撤销授权或暂停'
+      : 'Computer Use: manage desktop app grants, system-input access, recent operations and pause state'
+  }
   return props.zh
     ? '工作区：浏览当前工作区的文件树，可打开文件或把路径插入输入框（要打开某个具体文件请用旁边的「文件」按钮）'
     : 'Workspace: browse the current workspace file tree, open files or insert their paths into the input box (use the adjacent File button to open a specific file)'
@@ -396,7 +404,7 @@ const availableKinds = computed(() => DOCK_TAB_KINDS.filter((k) => {
 }))
 /** 类型分组：常用工具 vs 唯一面板（分支 / 待办 / 计划 / 轨迹 / 后台任务） */
 const primaryKinds = computed(() => availableKinds.value.filter(k => k === 'files' || k === 'terminal' || k === 'browser'))
-const uniqueKinds = computed(() => availableKinds.value.filter(k => k === 'branch' || k === 'todos' || k === 'plan' || k === 'trajectory' || k === 'jobs' || k === 'recall' || k === 'subagents'))
+const uniqueKinds = computed(() => availableKinds.value.filter(k => k === 'branch' || k === 'todos' || k === 'plan' || k === 'trajectory' || k === 'jobs' || k === 'recall' || k === 'subagents' || k === 'cua'))
 /** 空面板（没有标签时）直接建标签；空白新标签页则把当前页转成目标类型 */
 function chooseKind(kind: ChatDockTabKind) {
   const active = props.tabs.find((t) => t.id === props.activeTabId)

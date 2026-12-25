@@ -7,6 +7,22 @@
 
 ---
 
+## 2026-12-26
+
+### Added
+
+- **Computer Use on Linux**: added an X11/XWayland helper with AT-SPI tree reading plus `invoke`/`setValue`, screenshots, coordinate clicks, dragging, keys and text typing; Linux coordinate/keyboard input needs session-scoped system-input consent, AT-SPI needs `python3-gi` and `gir1.2-atspi-2.0`, and native Wayland windows remain unsupported.
+- **Automatic consent for system input requests**: the side-panel switch is now “Allow input requests” and defaults on; the first real keyboard/mouse request in a session (including Windows typing/paste, scrolling and Linux XTest input) shows a session-scoped consent question, then automatically activates the target window and runs that operation; a denial suppresses further prompts for that session, consent expires on restart or a new session, and subagents or unattended runs cannot request it.
+
+### Fixed
+
+- **Computer Use window selection and action feedback**: transient empty-title popups such as Word tool windows now sort after the stable main window and are marked with `isOwned`, preventing the repeated `WINDOW_NOT_FOUND` after Escape closes a transient window; accessibility trees advertise available actions, and `invoke`/`setValue` return `dispatched:false` instead of a tool failure when no applicable action exists.
+- **Computer Use foreground/background input**: Windows `typeText`/`paste` and scrolling on every platform now always use system input like DSH, returning a clear error when system input is disabled or the target is not in front instead of reporting Word-ignored background posts as success; results now state that `dispatched:true` is delivery evidence only and needs screenshot/tree verification.
+- **Computer Use state and debug output**: accessibility snapshots stay current until the next read instead of being invalidated by ordinary actions; window/application console and JSON output no longer leaks internal services, process handles or grant data; Windows application paths are normalized case-insensitively to reuse and migrate grants without duplicate Word approvals, with compatibility for common key-chord, coordinate and screenshot alias forms.
+- **Reusable window IDs across Computer Use calls**: the main process now caches public window records found by `getWindows()`, so `app.getWindow(oldWindowId)` in a later `cua_run_code` no longer fails because the new program scope lacks a local list; liveness and app ownership are still checked on the actual operation, while element IDs remain valid only for the current program's accessibility snapshot.
+
+---
+
 ## 2026-12-25
 
 ### Added
@@ -16,6 +32,7 @@
 - **Continuable subagents**: subagents now have stable names and tree paths, root-scoped concurrency limits, and persisted sessions; background subagents can be continued and original sessions can be resumed after app restart.
 - **Session permissions picker**: the home composer now offers Read only, Workspace write and Full access presets that bundle the sandbox mode with the approval policy and pin the choice to the current chat; the Settings option is now the default for new chats.
 - **Messaging a running subagent**: `resume_subagent` now injects the message as Steer at the running child's next step boundary without interrupting its current work, while idle or restarted children still resume their original session.
+- **Computer Use (Windows)**: added the restricted programmatic `cua_run_code` tool with API-reference/reset helpers that use a separate native helper to observe authorized application windows, accessibility trees and screenshots and to click, type or scroll; app access needs separate consent, system mouse/keyboard is off by default, and the Computer Use side panel manages grants, recent actions, system input and pause while subagents inherit root grants and scheduled runs cannot prompt for new consent.
 
 ### Fixed
 
