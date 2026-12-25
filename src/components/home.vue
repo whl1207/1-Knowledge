@@ -815,10 +815,13 @@
                   <span
                     v-if="deliverableCanOpenInDock(file)"
                     class="deliverable-action"
-                    :title="store.locales == 'zh' ? '在右侧面板打开' : 'Open in side panel'"
+                    :title="store.singleWindowMode
+                      ? (store.locales == 'zh' ? '在右侧面板打开' : 'Open in side panel')
+                      : (store.locales == 'zh' ? '在文件窗口打开（当前为多窗口模式）' : 'Open in file window (multi-window mode)')"
+                    :class="{ 'deliverable-action-window': !store.singleWindowMode }"
                     @click.stop="openDeliverableInDock(file)"
                   >
-                    <i class="fa fa-columns"></i>
+                    <i class="fa" :class="store.singleWindowMode ? 'fa-columns' : 'fa-window-restore'"></i>
                   </span>
                   <span
                     class="deliverable-action"
@@ -6388,6 +6391,13 @@ const openDeliverableInDock = async (file: { path: string }) => {
     label: name,
     type: 'file',
     extension: ext,
+  }
+  // 多窗口模式：右侧栏按设计不承载文件标签（dockVisibleTabs 过滤 file），
+  // 必须走统一 openFileByMode 打开独立文件窗口；否则只写入被隐藏的 file tab，
+  // 用户看到的就是“点在右侧面板打开没反应”。与 onDockOpenFile 保持同一口径。
+  if (!store.singleWindowMode) {
+    store.openFileByMode(data)
+    return
   }
   if (store.openSpecialFile(data)) return
   if (!(await dockConfirmLeave())) return

@@ -26,6 +26,7 @@
 - **Approval and escalation isolation**: sensitive operations use one-shot approval with an audit trail; subagents cannot escalate themselves, and a `run_code` grant applies only to that program and its nested tool calls.
 - **Unified policy and truthful enforcement reports**: file writes now share one policy that rejects read-only or out-of-scope paths, and tool results report the actual backend and enforcement level instead of presenting policy intent as OS-level isolation.
 - **Scheduled task status and failure visibility**: the renderer now reports execution status directly, and exhausted retries leave a clear failure message in the target chat and UI instead of silently giving up.
+- **Opening deliverables in the side panel**: fixed “Open in side panel” doing nothing in multi-window mode; it now opens the file window according to the active window mode, with the button tooltip explaining which result to expect.
 
 ---
 
