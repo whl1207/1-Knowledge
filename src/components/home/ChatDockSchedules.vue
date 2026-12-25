@@ -20,9 +20,6 @@
       <span>{{ T('当前会话没有关联的定时任务。', 'No scheduled tasks are associated with this chat.') }}</span>
     </div>
     <template v-else>
-      <div class="cds-intro">
-        {{ T('这里显示创建、投递或关联到当前会话的定时任务；定时执行仍会在目标会话中自动开一轮。', 'Tasks created for, delivered to, or otherwise involving this chat are shown here. Scheduled runs still start automatically in their target chat.') }}
-      </div>
       <div v-for="task in tasks" :key="task.id" class="cds-card" :class="'status-' + task.status">
         <div class="cds-card-head">
           <span class="cds-card-title" :title="task.title || task.id">{{ task.title || task.id }}</span>
@@ -63,6 +60,9 @@
           <button class="cds-action" :disabled="historyLoading === task.id" @click="toggleHistory(task)">
             <i class="fa fa-history"></i>{{ historyOpen === task.id ? T('收起记录', 'Hide history') : T('运行记录', 'History') }}
           </button>
+          <button class="cds-action danger" :disabled="busy === task.id" :title="T('删除这个定时任务', 'Delete this scheduled task')" @click="removeTask(task)">
+            <i class="fa fa-trash-o"></i>{{ T('删除', 'Delete') }}
+          </button>
         </div>
 
         <div v-if="historyOpen === task.id" class="cds-history">
@@ -74,14 +74,13 @@
           </div>
         </div>
       </div>
-      <div class="cds-foot">{{ T('可在这里暂停、立即运行或查看投递记录；新建/编辑仍使用左上角的自动化任务面板。', 'Pause, run now or inspect delivery history here; create or edit tasks from the Scheduled tasks panel in the top-left toolbar.') }}</div>
     </template>
   </div>
 </template>
 
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { editSchedule, runScheduleNow, scheduleHistory, type ScheduleReceipt, type ScheduleTask } from '@/lib/scheduleClient'
 import { describeTiming } from '@/shared/scheduleTime'
 
@@ -165,6 +164,26 @@ async function toggleHistory(task: ScheduleTask) {
   } catch (e: any) { ElMessage.error(T('读取运行记录失败：', 'Failed to load history: ') + (e?.message || e)) } finally { if (historyLoading.value === task.id) historyLoading.value = '' }
 }
 
+async function removeTask(task: ScheduleTask) {
+  try {
+    await ElMessageBox.confirm(
+      T(`删除「${task.title || task.id}」？已投递的消息不会撤回。`, `Delete “${task.title || task.id}”? Delivered messages stay.`),
+      T('删除任务', 'Delete task'),
+      { type: 'warning', confirmButtonText: T('删除', 'Delete'), cancelButtonText: T('取消', 'Cancel') },
+    )
+  } catch { return }
+  busy.value = task.id
+  try {
+    const res = await editSchedule({ id: task.id, action: 'delete' })
+    if (!res.ok) ElMessage.error(res.message)
+    else {
+      ElMessage.success(T('已删除定时任务', 'Scheduled task deleted'))
+      if (historyOpen.value === task.id) { historyOpen.value = ''; history.value = [] }
+    }
+    emit('refresh')
+  } catch (e: any) { ElMessage.error(T('删除失败：', 'Delete failed: ') + (e?.message || e)) } finally { busy.value = '' }
+}
+
 watch(() => props.chatId, () => { historyOpen.value = ''; history.value = []; historyLoading.value = ''; busy.value = '' })
 // No local timers: the host refreshes the task list and owns the schedule:changed subscription.
 onBeforeUnmount(() => { busy.value = '' })
@@ -179,8 +198,6 @@ onBeforeUnmount(() => { busy.value = '' })
 .cds-icon-btn:hover { opacity: 1; color: var(--fontActiveColor); }
 .cds-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 28px 12px; text-align: center; opacity: .7; line-height: 1.5; }
 .cds-empty > i { font-size: 22px; opacity: .45; }
-.cds-intro, .cds-foot { opacity: .58; font-size: 11px; line-height: 1.55; padding: 2px 2px 8px; }
-.cds-foot { padding: 8px 2px 0; }
 .cds-card { border: 1px solid var(--borderColor); border-radius: 7px; padding: 9px 10px; margin-bottom: 9px; background: color-mix(in srgb, var(--fontColor) 2%, transparent); }
 .cds-card.status-paused { border-style: dashed; }
 .cds-card.status-ended { opacity: .72; }
@@ -204,6 +221,8 @@ onBeforeUnmount(() => { busy.value = '' })
 .cds-action { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 1px solid var(--borderColor); border-radius: 5px; background: transparent; color: var(--fontColor); font-size: 11px; line-height: 19px; cursor: pointer; }
 .cds-action:hover:not(:disabled) { color: var(--fontActiveColor); border-color: var(--fontActiveColor); }
 .cds-action:disabled { opacity: .4; cursor: default; }
+.cds-action.danger { color: #c0392b; }
+.cds-action.danger:hover:not(:disabled) { color: #e74c3c; border-color: #e74c3c; }
 .cds-history { margin-top: 8px; border-top: 1px dashed var(--borderColor); padding-top: 6px; }
 .cds-history-empty { opacity: .55; padding: 4px 0; font-size: 11px; }
 .cds-history-row { padding: 5px 0; border-bottom: 1px dashed color-mix(in srgb, var(--borderColor) 65%, transparent); }
