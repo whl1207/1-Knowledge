@@ -1,5 +1,5 @@
 <template>
-  <div class="cds-panel">
+  <div class="cds-panel scoll">
     <div class="cds-head">
       <div class="cds-title">
         <i class="fa fa-clock-o"></i>
