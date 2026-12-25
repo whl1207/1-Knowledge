@@ -1311,6 +1311,33 @@
                 </div>
               </div>
             </div>
+            <!-- 权限：对齐 DSH 的 permission-presets，一个选择器同时绑定沙箱模式与审批策略 -->
+            <div v-if="showsPermissionChip" class="permission-select-wrap">
+              <div
+                class="mode-linked-chip composer-chip permission-chip"
+                :class="{ active: showPermissionPicker, disabled: isAnyExecuting, 'permission-danger': currentPermission.sandboxMode === 'danger-full-access' }"
+                :title="permissionChipTitle"
+                @click.stop="togglePermissionPicker"
+              >
+                <i class="fa" :class="currentPermissionMeta.icon"></i>
+                <span class="mode-linked-name composer-chip-label">{{ permissionLabel }}</span>
+                <i class="fa fa-angle-down composer-chip-caret"></i>
+              </div>
+              <div v-if="showPermissionPicker" class="composer-panel permission-picker scoll" @click.stop>
+                <div
+                  v-for="p in PERMISSION_PRESETS"
+                  :key="p.id"
+                  class="composer-panel-item permission-option"
+                  :class="{ active: currentPermission.preset === p.id }"
+                  :title="store.locales == 'zh' ? p.descriptionZh : p.descriptionEn"
+                  @click="selectPermissionPreset(p.id)"
+                >
+                  <i class="fa" :class="p.icon"></i>
+                  <span class="composer-panel-name">{{ store.locales == 'zh' ? p.labelZh : p.labelEn }}</span>
+                  <i v-if="currentPermission.preset === p.id" class="fa fa-check composer-panel-check"></i>
+                </div>
+              </div>
+            </div>
             <!-- 对话模式：自研面板（原生 select 在窄窗口无法收成图标；
                  面板样式与其它输入区面板统一） -->
             <div class="mode-select-wrap">
@@ -1957,7 +1984,27 @@
 import { aikmDsh, aikmIpcAvailable } from '@/lib/aikmIpc'
 import { loadChatArchive, loadChatIndex, loadChatById, loadChatWindowById, deleteChatById, scheduleChatArchiveSave, flushChatArchiveSync, clearChatArchive } from '@/lib/chatArchive'
 import SchedulePanel from '@/components/schedule/SchedulePanel.vue'
-import { ackScheduleDelivery, onScheduleEvent, pendingScheduleDeliveries, type SchedulePendingItem } from '@/lib/scheduleClient'
+import { ackScheduleDelivery, onScheduleEvent, pendingScheduleDeliveries, reportScheduleExecution, type SchedulePendingItem } from '@/lib/scheduleClient'
+import {
+  SCHEDULED_RUN_QUEUE_KEY,
+  enqueueScheduledRun,
+  failScheduledRun,
+  nextScheduledRunForChat,
+  parseScheduledRunQueue,
+  removeScheduledRun,
+  serializeScheduledRunQueue,
+  type ScheduledRunItem,
+} from '@/lib/scheduledRunQueue'
+import {
+  PERMISSION_PRESETS,
+  applySelectionToConfig,
+  defaultSelectionFromGlobal,
+  presetMeta,
+  resolveChatPermission,
+  selectionOfPreset,
+  type PermissionPresetId,
+  type PermissionSelection,
+} from '@/shared/permissionPolicy'
 import { projectSessionEvents } from '@/lib/agent/sessionLogImport'
 import { chatJobOwnerIds, jobMatchesChat } from '@/shared/jobScope'
 import { anyModelConfigured } from '@/components/onboarding/onboardingState'
@@ -2043,7 +2090,7 @@ import {
 import { useChatModels } from '@/composables/useChatModels'
 import { usePendingQueue, type PendingQueueItem } from '@/composables/usePendingQueue'
 import { useAgentPresetMcpSync } from '@/composables/useAgentPresetMcpSync'
-import { useAgentRun } from '@/composables/useAgentRun'
+import { useAgentRun, type AgentRunMeta } from '@/composables/useAgentRun'
 import { useBackLayer } from '@/composables/useBackLayer'
 import { BACK_ORDER } from '@/platform/backLayers'
 import { agentBridge } from '@/platform/agentBridge'
@@ -3791,10 +3838,10 @@ const recallEntries = computed<ChatDockRecallEntry[]>(() => {
     if (message?.role === 'user') userTurn += 1
     let blocks = message?.role === 'assistant' ? message?.kbInfo?.relevantBlocks : null
     let kbPath = message?.kbInfo?.kbPath || ''
-    // 智能体模式：知识库检索来自 kb_search 工具结果，不在 message.kbInfo 里
+    // 智能体模式：知识库检索来自 kb_search / kb_search_keyword 工具结果，不在 message.kbInfo 里
     if (message?.role === 'assistant' && (!Array.isArray(blocks) || !blocks.length)) {
       const kbUnits = (Array.isArray(message.executionUnits) ? message.executionUnits : [])
-        .filter((u: any) => u?.description === 'kb_search' && u?.status === 'success' && Array.isArray(u?.result?.blocks) && u.result.blocks.length)
+        .filter((u: any) => (u?.description === 'kb_search' || u?.description === 'kb_search_keyword') && u?.status === 'success' && Array.isArray(u?.result?.blocks) && u.result.blocks.length)
       if (kbUnits.length) {
         blocks = kbUnits.flatMap((u: any) => u.result.blocks)
         kbPath = String(kbUnits[0]?.result?.kbPaths?.[0] || kbUnits[0]?.result?.kbPath || 'agent-kb')
@@ -4121,6 +4168,17 @@ onBeforeUnmount(stopPrefillPolling)
 // 才通过 steer 通道投给正在执行的 agent（主进程 claimPendingSteer 在 step 结束时领取）。
 // Ctrl+Enter = 置顶排队（只调整顺序）；「停止」(■) 才是真正打断。
 // 队列在渲染层是唯一事实源：投递前可编辑 / 拖动排序 / 置顶插队 / 删除 / 批量删除。
+const isChatBusyById = (chatId: string): boolean => {
+  const chat = (chats.value || []).find((c: any) => String(c?.id) === String(chatId))
+  if (!chat) return false
+  const g = globalExecutionState.value
+  if (g.isExecuting && String(g.chatId || '') === String(chatId)) return true
+  if (chat.isGenerating === true) return true
+  if ((chat.messages || []).some((m: any) => m?.isExecuting === true)) return true
+  if (chat.mode === 'swarm' && swarmRunning.value && String(swarmRunChatId.value || '') === String(chatId)) return true
+  return false
+}
+
 const {
   pending: pendingQueue,
   hasPending: hasPendingQueue,
@@ -4138,16 +4196,7 @@ const {
   restoreFromStorage: restorePendingQueue,
 } = usePendingQueue({
   getChatId: () => currentChat.value?.id,
-  isChatBusy: (chatId: string) => {
-    const chat = (chats.value || []).find((c: any) => c?.id === chatId)
-    if (!chat) return false
-    const g = globalExecutionState.value
-    if (g.isExecuting && g.chatId === chatId) return true
-    if (chat.isGenerating === true) return true
-    if ((chat.messages || []).some((m: any) => m?.isExecuting === true)) return true
-    if (chat.mode === 'swarm' && swarmRunning.value && swarmRunChatId.value === chatId) return true
-    return false
-  },
+  isChatBusy: (chatId: string) => isChatBusyById(chatId),
   canFlush: (chatId: string) => currentChat.value?.id === chatId,
   /**
    * 投递时机（DSH：在**下一个 step 边界**进给正在跑的 agent，不打断本轮）：
@@ -5728,6 +5777,7 @@ const toolIcons: Record<string, string> = {
   'run_code': 'fa-file-code-o',
   'shell': 'fa-terminal',
   'kb_search': 'fa-book',
+  'kb_search_keyword': 'fa-key',
   // Agentic（智能路由）知识库检索的工具单元图标
   'kb_prefetch': 'fa-bookmark-o',
   'file_search': 'fa-files-o',
@@ -5768,6 +5818,7 @@ const getToolLabel = (name: string): string => {
     'run_code': isZh ? '程序化调用' : 'Run Code',
     'shell': isZh ? '执行Shell' : 'Run Shell',
     'kb_search': isZh ? '知识库检索' : 'Knowledge Search',
+    'kb_search_keyword': isZh ? '知识库关键词检索' : 'KB Keyword Search',
     // Agentic（智能路由）知识库检索的工具单元（与智能体工具卡片同一套标签/图标）
     'kb_prefetch': isZh ? '知识库预取' : 'KB pre-fetch',
     'file_search': isZh ? '文件搜索' : 'File Search',
@@ -6705,12 +6756,141 @@ const applyScheduledAgent = (chat: any, tpl: any): boolean => {
     if (chat.config) delete chat.config.presetId
     return true
   }
-  if (tpl.agentPresetId) {
+  if (tpl.agentMode === 'agent2' || tpl.agentMode === 'skill') {
+    chat.mode = tpl.agentMode
+    if (chat.config) delete chat.config.presetId
+    return true
+  }
+  if (tpl.agentPresetId || tpl.agentMode === 'agent') {
     chat.mode = 'agent'
-    chat.config = { ...(chat.config || {}), presetId: String(tpl.agentPresetId) }
+    chat.config = { ...(chat.config || {}), ...(tpl.agentPresetId ? { presetId: String(tpl.agentPresetId) } : {}) }
     return true
   }
   return false
+}
+
+// 主进程只负责「到点」；这里才是真正的执行收件箱。队列落 localStorage，按 chatId 在原会话
+// 后台续跑（不切当前聊天、不改输入框），并用 taskId@occurrence 幂等。
+const scheduledRunQueue = ref<ScheduledRunItem[]>([])
+const scheduledRunRunning = ref<Record<string, boolean>>({})
+const scheduledRunning = new Set<string>()
+let scheduledFlushTimer: ReturnType<typeof setTimeout> | null = null
+let scheduledDeliverInFlight = false
+const persistScheduledRunQueue = () => {
+  try {
+    const raw = serializeScheduledRunQueue(scheduledRunQueue.value)
+    if (raw) localStorage.setItem(SCHEDULED_RUN_QUEUE_KEY, raw)
+    else localStorage.removeItem(SCHEDULED_RUN_QUEUE_KEY)
+  } catch { /* 存储满：本次仍可在内存中运行 */ }
+}
+const restoreScheduledRunQueue = () => {
+  try {
+    scheduledRunQueue.value = parseScheduledRunQueue(localStorage.getItem(SCHEDULED_RUN_QUEUE_KEY))
+  } catch { scheduledRunQueue.value = [] }
+}
+const kickScheduledFlush = (delay = 0) => {
+  if (scheduledFlushTimer) clearTimeout(scheduledFlushTimer)
+  scheduledFlushTimer = setTimeout(() => { scheduledFlushTimer = null; flushScheduledRuns() }, Math.max(0, delay))
+}
+const isBackgroundAgentMode = (mode: unknown): boolean => mode === 'agent' || mode === 'agent2' || mode === 'skill'
+const waitForChatIdle = async (chatId: string, timeoutMs = 2 * 60 * 60 * 1000): Promise<boolean> => {
+  const deadline = Date.now() + timeoutMs
+  // 给 send() 一点时间把 isGenerating / view.running 置起来，避免紧接着的首次检查误判已完成。
+  await new Promise((r) => setTimeout(r, 80))
+  while (Date.now() < deadline) {
+    if (!isChatBusyById(chatId)) return true
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  return !isChatBusyById(chatId)
+}
+const waitForAgentViewIdle = async (viewId: string, timeoutMs = 2 * 60 * 60 * 1000): Promise<boolean> => {
+  const deadline = Date.now() + timeoutMs
+  await new Promise((r) => setTimeout(r, 80))
+  while (Date.now() < deadline) {
+    const view = agentBridge.get(viewId) as any
+    if (!view || (view.status !== 'running' && view.status !== 'stopping')) return true
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  return false
+}
+
+/**
+ * 让定时任务在原生会话里自动开一轮：
+ * - 智能体类聊天（agent/agent2/skill）：直接把目标聊天传给 useAgentRun，不依赖 currentChat；
+ * - 普通 / 知识库等旧模式：仅在目标聊天当前空闲且处于前台时走旧发送路径；
+ * - 非前台普通聊天暂时留在持久队列，等用户切到该聊天后自动续走，不抢当前会话焦点。
+ */
+const runScheduledItem = async (chat: any, item: ScheduledRunItem) => {
+  if (scheduledRunning.has(item.id)) return
+  scheduledRunning.add(item.id)
+  scheduledRunRunning.value = { ...scheduledRunRunning.value, [item.id]: true }
+  try {
+    const meta: AgentRunMeta = { scheduleId: item.taskId, scheduleAt: item.scheduledAt, approvalPolicy: 'never', isolatedInput: true }
+    let view: any = null
+    let summary = ''
+    if (isBackgroundAgentMode(chat.mode)) {
+      if (chat.mode === 'agent') view = await handleAgentMode(item.prompt, chat, meta)
+      else view = await handleAgentLoopMode(item.prompt, chat, meta)
+      if (!view) throw new Error('智能体会话未能启动')
+      void reportScheduleExecution({ taskId: item.taskId, scheduledAt: item.scheduledAt, chatId: String(chat.id), status: 'running' }).catch(() => { /* 状态回报失败不中止任务 */ })
+      const settled = await waitForAgentViewIdle(String(view.id))
+      if (!settled) throw new Error('定时任务执行超时（2 小时）')
+      const finalView: any = agentBridge.get(String(view.id))
+      summary = String(finalView?.lastAssistantContent || '').trim()
+    } else if (String(currentChat.value?.id || '') === String(chat.id) && !isChatBusyById(chat.id)) {
+      await dispatchQueuedItem(chat.id, { id: item.id, at: Date.now(), text: item.prompt, display: item.prompt, mode: chat.mode })
+      void reportScheduleExecution({ taskId: item.taskId, scheduledAt: item.scheduledAt, chatId: String(chat.id), status: 'running' }).catch(() => { /* 忽略 */ })
+      const settled = await waitForChatIdle(String(chat.id))
+      if (!settled) throw new Error('定时任务执行超时（2 小时）')
+      const reply = [...(chat.messages || [])].reverse().find((m: any) => m?.role === 'assistant' && String(m?.content || '').trim())
+      summary = String(reply?.content || '').trim()
+    } else {
+      return
+    }
+    void reportScheduleExecution({ taskId: item.taskId, scheduledAt: item.scheduledAt, chatId: String(chat.id), status: 'completed', ...(summary ? { summary: summary.slice(0, 500) } : {}) }).catch(() => { /* 忽略 */ })
+    scheduledRunQueue.value = removeScheduledRun(scheduledRunQueue.value, item.id)
+    persistScheduledRunQueue()
+  } catch (e: any) {
+    console.warn('[schedule] 定时任务执行失败，保留待重试:', e)
+    const before = scheduledRunQueue.value.length
+    const errText = e?.message || String(e)
+    scheduledRunQueue.value = failScheduledRun(scheduledRunQueue.value, item.id, errText)
+    persistScheduledRunQueue()
+    if (scheduledRunQueue.value.length < before) {
+      // 重试耗尽：不只写控制台，也在目标聊天和界面给出明确失败卡，避免静默放弃。
+      void reportScheduleExecution({ taskId: item.taskId, scheduledAt: item.scheduledAt, chatId: String(chat.id), status: 'failed', error: errText }).catch(() => { /* 忽略 */ })
+      const zh = store.locales == 'zh'
+      chat.messages = [...(chat.messages || []), {
+        role: 'assistant',
+        content: zh ? `⚠️ 定时任务「${item.title || item.taskId}」执行失败：${errText}` : `⚠️ Scheduled task "${item.title || item.taskId}" failed: ${errText}`,
+        timestamp: Date.now(),
+      }]
+      saveChats()
+      ElMessage.error(zh ? `定时任务「${item.title || item.taskId}」已连续失败，已停止重试` : `Scheduled task "${item.title || item.taskId}" failed repeatedly and was stopped`)
+    }
+  } finally {
+    scheduledRunning.delete(item.id)
+    const next = { ...scheduledRunRunning.value }
+    delete next[item.id]
+    scheduledRunRunning.value = next
+    kickScheduledFlush(300)
+  }
+}
+
+/** 扫描所有聊天：某个聊天空闲就把它的下一条定时任务拉起来，互不阻塞、不切前台。 */
+const flushScheduledRuns = () => {
+  const now = Date.now()
+  for (const item of [...scheduledRunQueue.value]) {
+    if (scheduledRunning.has(item.id)) continue
+    const chat: any = (chats.value || []).find((c: any) => String(c?.id) === String(item.chatId))
+    if (!chat || isChatBusyById(chat.id)) continue
+    const runnable = isBackgroundAgentMode(chat.mode)
+      || String(currentChat.value?.id || '') === String(chat.id || '')
+    if (!runnable) continue
+    if (nextScheduledRunForChat([item], chat.id, now) !== item && (!item.nextAttemptAt || item.nextAttemptAt > now)) continue
+    void runScheduledItem(chat, item)
+  }
+  if (scheduledRunQueue.value.some((x) => x.nextAttemptAt && x.nextAttemptAt > now)) kickScheduledFlush(5000)
 }
 
 /** 把一条待投递落进目标聊天；返回是否已确认（ack） */
@@ -6745,33 +6925,37 @@ const deliverScheduledItem = async (item: SchedulePendingItem) => {
   // 投递到已有对话时，也按任务指定的智能体切换（否则「用什么智能体执行」这个选项形同虚设）
   const targetChat: any = chats.value.find((c: any) => String(c?.id) === chatId)
   if (targetChat && applyScheduledAgent(targetChat, tpl)) saveChats()
-  const isCurrent = String(currentChat.value?.id || '') === chatId
-  if (isCurrent && currentChat.value?.isGenerating !== true) {
-    // 当前对话空闲：走待执行队列 → 以正常一轮发送（消息不会写两份）
-    enqueuePendingItem({ text: p.prompt, display: p.prompt, mode: 'normal' })
-    void flushPendingQueue()
-  } else {
-    // 其它对话 / 正在执行：作为一条带「定时投递」标记的用户消息落进那个对话
-    if (targetChat) {
-      targetChat.messages = [...(targetChat.messages || []), {
-        role: 'user',
-        content: p.prompt,
-        timestamp: Date.now(),
-        scheduleId: item.taskId,
-        scheduleAt: p.scheduledAt,
-      }]
-      saveChats()
-    }
+  // 关键：投递 ≠ 往消息数组塞一条不会执行的 user 消息。先落渲染层的持久执行收件箱，
+  // 再向主进程确认；目标聊天不是当前会话或正忙，也会在原 chatId 后台自动开一轮。
+  const runItem: ScheduledRunItem = {
+    id: `${item.taskId}@${p.scheduledAt}`,
+    taskId: item.taskId,
+    scheduledAt: p.scheduledAt,
+    chatId,
+    prompt: p.prompt,
+    title: item.title || p.title || '',
+    createdAt: Date.now(),
+    attempts: 0,
+  }
+  const queued = enqueueScheduledRun(scheduledRunQueue.value, runItem)
+  if (queued.added) {
+    scheduledRunQueue.value = queued.items
+    persistScheduledRunQueue()
   }
   await ackScheduleDelivery({ taskId: item.taskId, scheduledAt: p.scheduledAt, chatId })
+  flushScheduledRuns()
 }
 
 /** 拉取所有未确认的投递并落进收件箱（启动补投 + 收到广播时调用） */
 const deliverScheduledPending = async () => {
+  if (scheduledDeliverInFlight) return
+  scheduledDeliverInFlight = true
   try {
     const { items } = await pendingScheduleDeliveries()
-    for (const item of items) await deliverScheduledItem(item)
-  } catch { /* 非桌面端没有调度服务 */ }
+    for (const item of items) {
+      try { await deliverScheduledItem(item) } catch (e) { console.warn('[schedule] 单条定时投递处理失败:', e) }
+    }
+  } catch { /* 非桌面端没有调度服务 */ } finally { scheduledDeliverInFlight = false }
 }
 
 /**
@@ -6849,9 +7033,12 @@ onMounted(async () => {
   if (isFirstInit || chats.value.length === 0) {
     await loadChatsFromStorage()
   }
+  migrateChatPermissions()
   // 待执行队列从存储恢复（只保留仍存在的聊天），并尝试续发已空闲聊天的条目
   restorePendingQueue(new Set((chats.value || []).map((c: any) => String(c?.id ?? ''))))
   void flushPendingQueue()
+  restoreScheduledRunQueue()
+  flushScheduledRuns()
   // agent 事件订阅：把「step 边界」信号投影给队列（决定排队消息何时投给正在跑的 agent）
   subscribeAgentStepSignals()
   // 周期对账兜底：异常停止/主进程失联导致收尾事件缺失时，自动清转圈解锁聊天
@@ -6929,8 +7116,11 @@ onMounted(async () => {
       // 由「执行中」变为「空闲」的时刻：清理残留 inbox（见上第 3 条）
       if (state !== prev) dropLeftoverInboxForIdleChats()
       void flushPendingQueue()
+      flushScheduledRuns()
     }
   )
+  // 非智能体的旧模式目标只能在当前前台运行：用户切到该聊天且空闲时自动续走
+  watch(() => currentChat.value?.id, () => { kickScheduledFlush(0) })
 
   // 如果当前聊天是智能体模式（含已并入的技能模式），加载技能目录供 $技能名 触发
   if (currentChat.value.mode === 'agent2' || currentChat.value.mode === 'skill') {
@@ -6960,6 +7150,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', onBeforeUnloadChatArchive)
   unsubScheduleDeliver?.()
   unsubScheduleDeliver = null
+  if (scheduledFlushTimer) { clearTimeout(scheduledFlushTimer); scheduledFlushTimer = null }
   unsubChatsChanged?.()
   unsubChatsChanged = null
   if (scrollTimeout.value) {
@@ -7454,12 +7645,79 @@ const modeOptions = computed(() => {
 const showModePicker = ref(false)
 const showStrategyPicker = ref(false)
 const showSwarmRunModePicker = ref(false)
+const showPermissionPicker = ref(false)
+
+/** 权限控件只在真正会调工具的会话模式展示；LAN 访客由主机的协作权限决定，不在访客端改。 */
+const showsPermissionChip = computed(() =>
+  !isBrowser && !!currentChat.value
+  && ['agent', 'agent2', 'skill', 'swarm'].includes(String(currentChat.value.mode || '')))
+const ensureChatPermission = (chat: any): PermissionSelection => {
+  const cfg: any = chat?.config || (chat.config = {})
+  if (cfg.permissionPreset === undefined && cfg.sandboxMode === undefined && cfg.approvalPolicy === undefined) {
+    const def = defaultSelectionFromGlobal(store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'))
+    Object.assign(cfg, applySelectionToConfig(cfg, def))
+    return def
+  }
+  return resolveChatPermission(cfg, store.pythonSandbox)
+}
+const currentPermission = computed<PermissionSelection>(() => {
+  const chat: any = currentChat.value
+  if (!chat) return defaultSelectionFromGlobal('workspace')
+  return resolveChatPermission(chat.config, store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'))
+})
+const currentPermissionMeta = computed(() => presetMeta(currentPermission.value.preset))
+const permissionLabel = computed(() => store.locales == 'zh' ? currentPermissionMeta.value.labelZh : currentPermissionMeta.value.labelEn)
+const permissionChipTitle = computed(() => {
+  const p = currentPermission.value
+  const desc = store.locales == 'zh' ? currentPermissionMeta.value.descriptionZh : currentPermissionMeta.value.descriptionEn
+  return `${store.locales == 'zh' ? '会话权限' : 'Session permissions'}：${permissionLabel.value}（${p.sandboxMode} + approval ${p.approvalPolicy}）\n${desc}\n${permissionBackendSummary.value}\n${store.locales == 'zh' ? '点击切换（仅影响本聊天，下一条工具调用/下一轮生效）' : 'Click to change (this chat only; applies to the next tool call/turn)'}`
+})
+const permissionBackendSummary = computed(() => {
+  const mode = currentPermission.value.sandboxMode
+  if (mode === 'danger-full-access') return store.locales == 'zh' ? '后端：unrestricted · enforcement: none（无系统级隔离）' : 'Backend: unrestricted · enforcement: none (no OS isolation)'
+  return store.locales == 'zh'
+    ? '文件工具：app-path-policy（partial/本次调用强制） · shell：direct-shell（本轮未获批则拒绝） · Python：python-interpreter-guard（partial）'
+    : 'Files: app-path-policy (partial/this call) · shell: direct-shell (denied unless granted) · Python: python-interpreter-guard (partial)'
+})
+const togglePermissionPicker = () => {
+  if (isAnyExecuting.value || !showsPermissionChip.value) return
+  const next = !showPermissionPicker.value
+  closeComposerPanels()
+  showPermissionPicker.value = next
+}
+const selectPermissionPreset = (id: PermissionPresetId) => {
+  const sel = selectionOfPreset(id)
+  if (!sel) return
+  const chat: any = currentChat.value
+  if (!chat) return
+  Object.assign(chat.config, applySelectionToConfig(chat.config, sel))
+  showPermissionPicker.value = false
+  saveChats()
+  const meta = presetMeta(id)
+  ElMessage.success(store.locales == 'zh'
+    ? `已切换为「${meta.labelZh}」：${sel.sandboxMode} + approval ${sel.approvalPolicy}（仅当前聊天）`
+    : `Permissions set to ${meta.labelEn}: ${sel.sandboxMode} + approval ${sel.approvalPolicy} (this chat only)`)
+}
+/** 旧聊天/旧存档首次启动时 pin 一份权限快照；此后改全局默认不再影响旧聊天（对齐 DSH）。 */
+const migrateChatPermissions = () => {
+  let changed = false
+  for (const chat of (chats.value || []) as any[]) {
+    if (!chat?.config) continue
+    if (chat.config.permissionPreset === undefined && chat.config.sandboxMode === undefined && chat.config.approvalPolicy === undefined) {
+      const def = defaultSelectionFromGlobal(store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'))
+      Object.assign(chat.config, applySelectionToConfig(chat.config, def))
+      changed = true
+    }
+  }
+  if (changed) saveChats()
+}
 
 /** 关闭输入区所有自研面板（打开一个前先清掉其它，避免叠层） */
 const closeComposerPanels = () => {
   showModePicker.value = false
   showStrategyPicker.value = false
   showSwarmRunModePicker.value = false
+  showPermissionPicker.value = false
   showWorkspacePicker.value = false
   showAgentPresetPicker.value = false
   showSharedKbPicker.value = false
@@ -7741,6 +7999,7 @@ const swarmMissingPresets = ref<string[]>([])
 const closeHomeOverlays = (): boolean => {
   if (modelPickerVisible.value) { closeModelPicker(); return true }
   if (showModePicker.value) { showModePicker.value = false; return true }
+  if (showPermissionPicker.value) { showPermissionPicker.value = false; return true }
   if (showStrategyPicker.value) { showStrategyPicker.value = false; return true }
   if (showSwarmRunModePicker.value) { showSwarmRunModePicker.value = false; return true }
   if (showWorkspacePicker.value) { showWorkspacePicker.value = false; return true }
@@ -7915,6 +8174,10 @@ const onDocMouseDownForPresetPicker = (e: MouseEvent) => {
   if (showWorkspacePicker.value) {
     const wsWrap = document.querySelector('.workspace-select-wrap') as HTMLElement | null
     if (!wsWrap || !wsWrap.contains(e.target as Node)) showWorkspacePicker.value = false
+  }
+  if (showPermissionPicker.value) {
+    const permissionWrap = document.querySelector('.permission-select-wrap') as HTMLElement | null
+    if (!permissionWrap || !permissionWrap.contains(e.target as Node)) showPermissionPicker.value = false
   }
   if (!showAgentPresetPicker.value && !showSharedKbPicker.value && !showSwarmMemberPicker.value
     && !showModePicker.value && !showStrategyPicker.value && !showSwarmRunModePicker.value) return
@@ -8598,6 +8861,7 @@ const loadChatsFromStorage = async () => {
 function createNewChatData(): Chat {
   const isCustom = store.AIconfig.llm.type === 'custom'
   const customIndex = isCustom ? (store.AIconfig.llm.custom.activeIndex ?? 0) : undefined
+  const perm = defaultSelectionFromGlobal(store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'))
   return {
     id: Date.now().toString(),
     schemaVersion: 2,
@@ -8616,6 +8880,9 @@ function createNewChatData(): Chat {
       kbPath: undefined,
       kbTopK: 5,
       retrievalStrategy: 'similarity',
+      permissionPreset: perm.preset,
+      sandboxMode: perm.sandboxMode,
+      approvalPolicy: perm.approvalPolicy,
       workflowPath: undefined,
       workflowData: undefined
     },
@@ -9939,10 +10206,11 @@ watch(() => chats.value, () => { void attachCurrentMcpMirror() }, { flush: 'post
 /** Agent 预设模式发送：已迁移到 agent 循环 + 统一工具注册表（useAgentRun.handleAgentPresetMode）。
  *   systemPrompt = 预设提示（角色 + 知识库能力说明），能力槽 → 工具白名单，
  *   kbPaths = 预设关联知识库，seedHistory = 聊天历史种子保持上下文。 */
-const handleAgentMode = async (message: string) => {
-  const preset = store.agentPresets.find((c: any) => c.id === currentChat.value.config.presetId)
+const handleAgentMode = async (message: string, targetChat?: any, meta?: AgentRunMeta) => {
+  const chat = targetChat || currentChat.value
+  const preset = store.agentPresets.find((c: any) => c.id === chat.config?.presetId)
   if (!preset) return
-  await handleAgentPresetMode(message, preset)
+  return await handleAgentPresetMode(message, preset, chat, meta)
 }
 
 
@@ -12858,6 +13126,7 @@ const toolArgStreamKey = (n: string): string | null => {
     case 'web_search':
     case 'server-search':
     case 'kb_search':
+    case 'kb_search_keyword':
     case 'search_files': return 'query'
     case 'read_image': return 'path'
     case 'working_directory': return 'path'
@@ -12927,6 +13196,7 @@ const unitArgsText = (unit: any): string => {
       // 服务端搜索（deepseek-responses）：查询词作为入参显示
       return typeof args?.query === 'string' ? args.query : prettyJson(args)
     case 'kb_search':
+    case 'kb_search_keyword':
       return typeof args?.query === 'string' ? args.query : prettyJson(args)
     case 'skill':
       // 只显示技能名（loadSkill 的入参就是 name）
@@ -13185,7 +13455,7 @@ const unitResultText = (unit: any): string => {
 const UNIT_RESULT_BODY_MAX = 20_000
 /** 展开后应直接展示 modelText 的工具（折叠摘要只有路径/命令/计数，容易与参数区重复） */
 const MODEL_TEXT_RESULT_TOOLS = new Set([
-  'read_file', 'shell', 'glob', 'search_files', 'kb_search',
+  'read_file', 'shell', 'glob', 'search_files', 'kb_search', 'kb_search_keyword',
   'job_list', 'job_output', 'working_directory', 'web_fetch',
 ])
 const clampResultBody = (text: string): string => {
@@ -14148,6 +14418,24 @@ const scrollDetailsContentToBottom = (element: HTMLElement) => {
 }
 .composer-panel-search-clear:hover {
   opacity: 0.9;
+}
+
+.permission-select-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.input-controls .permission-chip.permission-danger {
+  border-color: color-mix(in srgb, #e67e22 60%, var(--borderColor));
+  color: #d35400;
+}
+.permission-picker {
+  min-width: 190px;
+  width: 210px;
+  max-width: min(260px, 92vw);
+}
+.permission-option {
+  padding: 6px 8px;
 }
 
 .workspace-picker {
@@ -16798,6 +17086,9 @@ select {
   font-family: inherit;
   font-size: 12px;
   line-height: 1.55;
+  /* v-html 渲染的 Markdown 已生成 <p>/<br> 等块级结构；这里再继承父级的 pre-wrap
+     会把标签之间的源码换行也当可见换行，导致展开的思考步骤出现大量空行。 */
+  white-space: normal;
 }
 :deep(.tool-result-box ol),
 :deep(.tool-result-box ul) {

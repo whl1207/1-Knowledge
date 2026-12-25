@@ -755,7 +755,7 @@ const handleEnvironmentChange = async (envType: 'safe' | 'workspace' | 'trusted'
   store.saveConfig()
 }
 
-// 权限策略仅展示：由执行环境决定（完全访问=直接放行不询问，只读/工作区写入=执行前询问）
+// 新聊天默认权限：已有各自权限卡片（permissionPreset）的聊天不受这里的修改影响。
 const approvalPolicyLabel = computed(() => {
   const zh = store.locales === 'zh'
   if ((store.pythonSandbox || 'workspace') === 'trusted') return zh ? '直接放行' : 'No Ask'
@@ -768,17 +768,17 @@ const approvalPolicyDescription = computed(() => {
   const env = store.pythonSandbox || 'workspace'
   if (env === 'trusted') {
     return zh
-      ? '完全访问：执行 Python/Shell/联网不弹确认框，直接放行。'
-      : 'Full access: Python/Shell/Web run without confirmation.'
+      ? '完全访问：文件/命令直接放行；需要审批的操作自动拒绝（never）。'
+      : 'Full access: file/commands run directly; operations that require approval are rejected (never).'
   }
   if (env === 'workspace') {
     return zh
-      ? '工作区写入：执行 Python/Shell/联网前会弹出确认框，需您批准。'
-      : 'Workspace: Python/Shell/Web require confirmation before running.'
+      ? '工作区写入：只允许工作区内的文件写入；越界或提权操作逐次询问（ask）。'
+      : 'Workspace write: writes stay inside the workspace; wider retries require approval (ask).'
   }
   return zh
-    ? '只读安全：执行 Python/Shell/联网前会弹出确认框，需您批准。'
-    : 'Read-only: Python/Shell/Web require confirmation before running.'
+    ? '只读：不改文件、不执行命令；更宽操作逐次询问（ask）。'
+    : 'Read-only: no file changes or commands; wider retries require approval (ask).'
 })
 
 // 环境能力介绍（随执行环境实时变化，各环境有不同介绍）
@@ -787,17 +787,17 @@ const environmentCapabilitySummary = computed(() => {
   const env = store.pythonSandbox || 'workspace'
   if (env === 'trusted') {
     return zh
-      ? '环境能力：无限制，可执行系统级操作（shell/os 等）。'
-      : 'Capabilities: unrestricted, incl. system-level operations (shell/os).'
+      ? '真实 enforcement：无 OS 级隔离；内置工具不限制路径。'
+      : 'Actual enforcement: no OS isolation; built-in tools do not restrict paths.'
   }
   if (env === 'workspace') {
     return zh
-      ? '环境能力：可读写文件与联网，仍禁止系统级操作（os/subprocess 等）。'
-      : 'Capabilities: file I/O & network allowed, system-level ops still blocked.'
+      ? '真实 enforcement：内置文件工具由应用层强制工作区边界；Python 为解释器级 partial；尚非 OS 沙箱。'
+      : 'Actual enforcement: built-in file tools enforce a workspace boundary in-app; Python is interpreter-level partial; not an OS sandbox yet.'
   }
   return zh
-    ? '环境能力：仅纯计算（numpy/pulp 等），不能读写文件与联网。'
-    : 'Capabilities: compute only (numpy/pulp etc.), no file I/O or network.'
+    ? '真实 enforcement：内置文件工具拒绝写入（应用层）；Python 为解释器级限制；尚非 OS 沙箱。'
+    : 'Actual enforcement: built-in file tools deny writes in-app; Python has interpreter-level limits; not an OS sandbox yet.'
 })
 // ================ localStorage 占用统计（初始化按钮中显示） ================
 // 容量上限与格式化见 @/lib/settingsData（与「数据」页同一口径）
@@ -1482,13 +1482,13 @@ onBeforeUnmount(() => {
 
           <!-- 安全策略（原执行环境） -->
           <div class="form-group">
-            <label>{{ store.locales=='zh'?'安全策略' : 'Security Policy' }}</label>
+            <label>{{ store.locales=='zh'?'新聊天默认权限' : 'Default permissions for new chats' }}</label>
             <div class="environment-selector">
               <div 
                 class="environment-option"
                 :class="{ active: (store.pythonSandbox || 'workspace') === 'safe' }"
                 @click="handleEnvironmentChange('safe')"
-                :title="store.locales=='zh' ? '只读沙箱：禁止文件写入、网络请求与子进程，有代码安全检查' : 'Read-only sandbox: blocks file writes, network, and subprocess; with code safety checks'"
+                :title="store.locales=='zh' ? '只读：内置文件工具拒绝写入；更宽操作逐次询问。当前为应用层策略，尚未接入 OS 级进程沙箱。' : 'Read-only: built-in file tools deny writes; wider retries need approval. Application-level policy, not an OS process sandbox yet.'"
               >
                 <i class="fa fa-shield"></i>
                 <span>{{ store.locales=='zh' ? '只读安全' : 'Read-only' }}</span>
@@ -1497,7 +1497,7 @@ onBeforeUnmount(() => {
                 class="environment-option"
                 :class="{ active: store.pythonSandbox === 'workspace' }"
                 @click="handleEnvironmentChange('workspace')"
-                :title="store.locales=='zh' ? '工作区沙箱：放行文件读写与网络请求，仍禁止系统级操作（类似 Codex workspace-write）' : 'Workspace sandbox: allows file I/O and network requests, still blocks system-level operations (like Codex workspace-write)'"
+                :title="store.locales=='zh' ? '工作区写入：内置文件工具只允许写当前工作区；越界/提权逐次询问，Python 为解释器级限制。尚未接入 OS 级沙箱。' : 'Workspace write: built-in file tools only write inside the current workspace; wider retries need approval; Python is interpreter-level. Not an OS sandbox yet.'"
               >
                 <i class="fa fa-pencil-square-o"></i>
                 <span>{{ store.locales=='zh' ? '工作区写入' : 'Workspace' }}</span>
@@ -1506,7 +1506,7 @@ onBeforeUnmount(() => {
                 class="environment-option"
                 :class="{ active: store.pythonSandbox === 'trusted' }"
                 @click="handleEnvironmentChange('trusted')"
-                :title="store.locales=='zh' ? '完全访问：无限制直接运行，请确保代码来源可信（类似 Codex danger-full-access）' : 'Full access: unrestricted direct execution, ensure code is from trusted sources (like Codex danger-full-access)'"
+                :title="store.locales=='zh' ? '完全访问：内置工具不限制路径、命令直接放行，需要审批的操作自动拒绝；无 OS 级隔离，请只用于可信任务。' : 'Full access: built-in tools do not restrict paths, commands run directly, approval-required actions are rejected; no OS isolation, trusted tasks only.'"
               >
                 <i class="fa fa-unlock"></i>
                 <span>{{ store.locales=='zh' ? '完全访问' : 'Full Access' }}</span>

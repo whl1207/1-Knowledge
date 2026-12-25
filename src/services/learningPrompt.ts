@@ -568,7 +568,7 @@ export function solverAgentPrompt(
 绑定知识库：${kb}（${ctx.kbPath}）
 
 【可用工具与用法】
-- kb_search：在当前知识库中检索切片，是本任务的首选工具；可按不同侧面多次调用，不要只查一次就作答。
+- kb_search / kb_search_keyword：在当前知识库中检索切片。kb_search 用嵌入模型做语义检索（模型不可用时自动退回关键词）；kb_search_keyword 是本地关键词/BM25 检索，不依赖嵌入模型，适合精确术语、编号、型号，也可在语义检索不可用时使用。两者都可按不同侧面多次调用。
 - search_files：在工作区文件中按文本查找（找散落在文件里的原文/出处）。
 - read_file / list_dir：需要看原文或了解文件构成时使用（read_file 返回带行号内容，offset / limit 以行为单位；末尾写「本次第 a-b 行 / 共 T 行」，没读完就用 offset=下一行 续读）。
 
@@ -577,7 +577,7 @@ export function solverAgentPrompt(
 2. 只依据工具实际返回的内容作答，禁止使用你自己的知识补充或推测。
 3. 【检索预算】kb_search 总数不超过 4 次，每次换一个角度/关键词，不要用同一个词反复重试；search_files 同理。连续几次检索都为空时，不要继续换工具空转（不要反复试 list_dir/read_file 碰运气），直接用一句话说明“知识库未检索到相关内容”并给出原因（如嵌入模型未配置 / 切片为空），然后结束本轮。
 4. 【工具边界】list_dir 只能传目录，不要对 .md/.kb 等文件路径调用；要看文件内容用 read_file。若工具报错，读懂错误信息后再决定是否换用法，不要重复同一个错误调用。
-5. 若 kb_search 报“嵌入模型不可用/检索失败”，改用 search_files（mode="keyword"）在文件中查找，并在回答里说明本次为关键词查找。
+5. 若语义检索不可用或想查精确术语，直接用 kb_search_keyword（必要时再用 search_files mode="keyword" 在文件中查找），并在回答里说明本次检索方式。
 6. 输出 Markdown，结构为：先「结论」段（1-3 句直接回答），再「依据」段（逐条说明推理，每条句末用 [编号] 标注所依据的切片，编号对应 kb_search 返回的顺序）。
 7. 最后一步必须是生成最终回答（不要再调工具）；不要写“根据提供的切片”这类套话。${ctx.overview ? '\n\n【本轮提示】该问题属于总览型：请分多轮检索覆盖整体，不要只用一片内容作答。' : ''}`
   }
@@ -587,7 +587,7 @@ Workspace: ${ctx.workspace || '(not set)'}
 Bound knowledge base: ${kb} (${ctx.kbPath})
 
 [Tools]
-- kb_search: retrieve slices from the bound KB — the primary tool; call it multiple times for different aspects, never answer from a single call.
+- kb_search / kb_search_keyword: retrieve slices from the bound KB. kb_search is semantic (embeddings; automatically falls back to keyword matching when unavailable); kb_search_keyword is local BM25/keyword retrieval with no embedding dependency, useful for exact terms, codes or models. Call either multiple times from different angles; never answer from a single call.
 - search_files: literal text search across workspace files (locate original text).
 - read_file / list_dir: read original text or inspect the file layout (read_file returns line-numbered content; offset/limit are line numbers — continue with offset=next line until you see end-of-file).
 
@@ -596,7 +596,7 @@ Bound knowledge base: ${kb} (${ctx.kbPath})
 2. Answer ONLY from what the tools actually returned; never add your own knowledge or guesses.
 3. [Retrieval budget] kb_search at most 4 times, each with a different angle/keyword — do not repeat the same query; same for search_files. If several retrievals come back empty, stop trying other tools hoping for luck; state in one sentence that the KB has no matching content and why (e.g. embedding model not configured / no slices), then end the turn.
 4. [Tool boundaries] list_dir takes directories only — never pass a .md/.kb file path; use read_file for file content. When a tool errors, read the error before changing approach; never repeat the same failing call.
-5. If kb_search reports the embedding model is unavailable, fall back to search_files mode="keyword" and say so in the answer.
+5. If semantic retrieval is unavailable or you need exact terms, use kb_search_keyword (and search_files mode="keyword" if needed), and state which retrieval mode was used.
 6. Output Markdown: a "Conclusion" paragraph (1-3 sentences) then an "Evidence" section with [n] citations referencing the kb_search result order.
 7. The final step must be the answer itself (no more tool calls); no filler like "According to the provided slices".${ctx.overview ? '\n\n[Note] This is an overview question: retrieve across multiple rounds instead of answering from one slice.' : ''}`
 }

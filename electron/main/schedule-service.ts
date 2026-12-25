@@ -44,7 +44,7 @@ export interface ScheduleChatTemplate {
   /** 新建/复用目标时使用的智能体预设；__normal__ = 普通对话 */
   agentPresetId?: string
   agentPresetName?: string
-  agentMode?: 'agent' | 'normal'
+  agentMode?: 'agent' | 'normal' | 'agent2' | 'skill'
   /** 新建聊天时的权限快照（仅参考；实际权限仍由全局安全策略决定） */
   sandboxMode?: 'safe' | 'workspace' | 'trusted'
 }
@@ -170,7 +170,7 @@ function sanitizeTarget(input: any): ScheduleTarget | null {
     if (rawTpl.config && typeof rawTpl.config === 'object') tpl.config = rawTpl.config
     if (typeof rawTpl.agentPresetId === 'string' && rawTpl.agentPresetId.trim()) tpl.agentPresetId = rawTpl.agentPresetId.trim()
     if (typeof rawTpl.agentPresetName === 'string' && rawTpl.agentPresetName.trim()) tpl.agentPresetName = rawTpl.agentPresetName.trim()
-    if (rawTpl.agentMode === 'agent' || rawTpl.agentMode === 'normal') tpl.agentMode = rawTpl.agentMode
+    if (rawTpl.agentMode === 'agent' || rawTpl.agentMode === 'normal' || rawTpl.agentMode === 'agent2' || rawTpl.agentMode === 'skill') tpl.agentMode = rawTpl.agentMode
     if (rawTpl.sandboxMode === 'safe' || rawTpl.sandboxMode === 'workspace' || rawTpl.sandboxMode === 'trusted') tpl.sandboxMode = rawTpl.sandboxMode
     if (Object.keys(tpl).length) template = tpl
   }
@@ -571,6 +571,48 @@ export async function ackDelivery(input: {
   } : null
   task.pending = null
   task.updatedAt = nowIso()
+  await persist()
+  emitChanged()
+  return { ok: true, task }
+}
+
+/**
+ * 渲染层直接回报本次投递对应的本轮执行状态（比轮询聊天消息更及时、准确）。
+ * 只更新 `task.execution`，不改投递回执/下一次发生时刻；同一 occurrence 的后续回报
+ * （含失败后定时队列重试成功）可以覆盖旧终态，旧 occurrence 的迟到回报直接忽略。
+ */
+export async function reportExecution(input: {
+  taskId: string
+  scheduledAt: string
+  chatId?: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  summary?: string
+  error?: string
+}): Promise<ScheduleResult<{ task: ScheduleTask }>> {
+  await loadSchedules()
+  const task = tasks.find((t) => t.id === input?.taskId)
+  if (!task) return { ok: false, code: 'schedule_not_found', message: '任务不存在' }
+  const status = input?.status
+  if (!['queued', 'running', 'completed', 'failed', 'cancelled'].includes(String(status))) {
+    return { ok: false, code: 'schedule_input_invalid', message: '执行状态不合法' }
+  }
+  const scheduledAt = String(input?.scheduledAt || '')
+  const current = task.execution
+  if (!scheduledAt || (current && current.scheduledAt !== scheduledAt)) return { ok: true, task }
+  if (!current && !input.chatId) return { ok: true, task }
+  const now = nowIso()
+  const terminal = status === 'completed' || status === 'failed' || status === 'cancelled'
+  task.execution = {
+    taskId: task.id,
+    scheduledAt,
+    ...(input.chatId || current?.chatId ? { chatId: input.chatId || current?.chatId } : {}),
+    status,
+    startedAt: current?.startedAt || now,
+    ...(terminal ? { endedAt: now } : {}),
+    ...(input.summary ? { summary: String(input.summary).slice(0, 500) } : current?.summary ? { summary: current.summary } : {}),
+    ...(input.error ? { error: String(input.error).slice(0, 1000) } : {}),
+  }
+  task.updatedAt = now
   await persist()
   emitChanged()
   return { ok: true, task }

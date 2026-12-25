@@ -279,7 +279,7 @@ export function delegableToolSet(
           break
         case 'knowledge':
           // 知识库检索保留旧 fs 能力；技能与知识库一起受 knowledge 能力域控制。
-          ok = relax?.knowledge === true || (has('fs') && tool === 'kb_search')
+          ok = relax?.knowledge === true || (has('fs') && (tool === 'kb_search' || tool === 'kb_search_keyword'))
           break
         case 'web':
           // 兼容旧插件：声明 net 的插件仍保留联网检索；否则由用户授权 web。

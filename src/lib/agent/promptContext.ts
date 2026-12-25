@@ -107,8 +107,8 @@ export function buildKbCapabilityHint(caps: any, locales?: string): string {
   const files = caps?.knowledgeBaseFiles
   if (!caps?.accessKnowledgeBase || !Array.isArray(files) || files.length === 0) return ''
   return locales === 'en'
-    ? '\nYou have the "Access Knowledge Base" capability; use the kb_search tool to retrieve from your knowledge base when you need to reference it. You may adjust search terms and search multiple times for more comprehensive information.'
-    : '\n你拥有「访问知识库」能力，需要引用知识库资料时请使用 kb_search 工具自主检索，可更换检索词多次检索以获得更全面信息。'
+    ? '\nYou have the "Access Knowledge Base" capability. Choose the retrieval tool yourself: kb_search is semantic retrieval with embeddings (it falls back to keyword matching when embeddings are unavailable); kb_search_keyword is pure local BM25/keyword retrieval and is good for exact terms, codes, models or numbers. You may adjust search terms and search multiple times.'
+    : '\n你拥有「访问知识库」能力。请自主选择检索工具：kb_search 是语义检索（使用嵌入模型，不可用时自动退回关键词匹配），适合自然语言问题；kb_search_keyword 是本地 BM25/关键词检索，不调用嵌入模型，适合精确术语、编号、型号等字面匹配。可更换检索词多次检索。'
 }
 
 /** 技能库清单（告诉模型可用 skill 工具加载哪些技能；无技能时返回 ''） */

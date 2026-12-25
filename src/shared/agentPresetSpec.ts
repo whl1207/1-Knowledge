@@ -113,7 +113,7 @@ const CAPABILITY_NOTES: Record<string, string> = {
 const PRESET_RECIPES: Array<{ name: string; when: string; tools: string[] }> = [
   { name: '只读分析', when: '读代码 / 查资料 / 出结论，不改任何东西', tools: ['read_file', 'read_image', 'working_directory', 'search_files', 'glob', 'list_dir', 'web_search', 'web_fetch', 'ask_user', 'update_todo'] },
   { name: '编码助手', when: '要改文件并验证', tools: ['read_file', 'read_image', 'working_directory', 'search_files', 'glob', 'list_dir', 'write_file', 'replace_in_file', 'multi_replace', 'run_code', 'shell', 'update_plan', 'exit_plan_mode', 'update_todo', 'ask_user'] },
-  { name: '知识库问答', when: '只答用户资料里的内容（先关联 .kb）', tools: ['kb_search', 'read_file', 'read_image', 'working_directory', 'ask_user'] },
+  { name: '知识库问答', when: '只答用户资料里的内容（先关联 .kb）', tools: ['kb_search', 'kb_search_keyword', 'read_file', 'read_image', 'working_directory', 'ask_user'] },
   { name: '工具调度', when: '经 MCP 调外部服务（Office / 浏览器 / 自定义）', tools: ['mcp_call', 'ask_user', 'update_todo'] },
 ]
 
@@ -414,8 +414,8 @@ export function validatePreset(input: any, ctx: PresetValidationContext = {}): P
 
   // kb_search：没关联 .kb 时运行时不会注入
   const kbFiles = dedupe(asStringArray(caps.knowledgeBaseFiles))
-  if (enabledTools.includes('kb_search') && !kbFiles.length) {
-    warnings.push({ code: 'kb.no_files', message: '开了 kb_search 但 capabilities.knowledgeBaseFiles 为空：运行时不会注入该工具，模型会以为不能检索' })
+  if ((enabledTools.includes('kb_search') || enabledTools.includes('kb_search_keyword')) && !kbFiles.length) {
+    warnings.push({ code: 'kb.no_files', message: '开了知识库检索（kb_search / kb_search_keyword）但 capabilities.knowledgeBaseFiles 为空：运行时不会注入这些工具，模型会以为不能检索' })
   }
   if (kbFiles.length && Array.isArray(ctx.kbPaths) && ctx.kbPaths.length) {
     const knownKb = new Set(ctx.kbPaths)

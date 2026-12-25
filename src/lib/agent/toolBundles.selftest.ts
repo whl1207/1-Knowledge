@@ -67,7 +67,7 @@ export function runToolBundlesSelfTest(): ToolBundlesCase[] {
     bundlesOfTools(['read_file']).bundles.join(',') === 'files')
 
   // ---- 4) 运行门控：明确不可用才过滤 ----
-  const all = ['read_image', 'read_file', 'shell', 'write_file', 'kb_search', 'mcp_call', 'browser_navigate', 'ask_user', 'exit_plan_mode', 'run_subagent']
+  const all = ['read_image', 'read_file', 'shell', 'write_file', 'kb_search', 'kb_search_keyword', 'mcp_call', 'browser_navigate', 'ask_user', 'exit_plan_mode', 'run_subagent']
   const gated = applyToolGates(all, {
     supportsVision: false,
     sandboxMode: 'safe',
@@ -77,14 +77,17 @@ export function runToolBundlesSelfTest(): ToolBundlesCase[] {
     interactive: false,
     nestedDepth: 1,
   })
-  add('所有硬门控同时命中时只保留无环境依赖的 read_file',
-    gated.length === 1 && gated[0] === 'read_file',
+  add('所有硬门控同时命中时只保留基础文件工具（沙箱模式交由运行时策略）',
+    gated.length === 3 && gated.includes('read_file') && gated.includes('write_file') && gated.includes('shell'),
     gated.join(','))
   add('未提供环境事实时不误伤', applyToolGates(all, {}).length === all.length)
   add('无工作区事实不影响文件工具（文件工具可走绝对路径）',
     applyToolGates(['read_file', 'list_dir'], {}).length === 2)
   add('workspace 沙箱不拦 shell', applyToolGates(['shell'], { sandboxMode: 'workspace' }).includes('shell'))
-  add('safe 沙箱拦 shell 与写入', !applyToolGates(['shell', 'write_file'], { sandboxMode: 'safe' }).includes('shell'))
+  add('只读权限不再静态隐藏工具，由运行时统一返回 SANDBOX_DENIED 与提权指引',
+    applyToolGates(['shell', 'write_file'], { sandboxMode: 'safe' }).length === 2
+    && applyToolGates(['shell', 'write_file'], { sandboxMode: 'read-only' }).length === 2)
+  add('未关联知识库时语义与关键词检索都被门控', !applyToolGates(['kb_search', 'kb_search_keyword'], { hasKnowledge: false }).length)
   add('视觉明确不支持时拦 read_image', !applyToolGates(['read_image'], { supportsVision: false }).includes('read_image'))
   add('视觉未知时保留 read_image', applyToolGates(['read_image'], {}).includes('read_image'))
   add('门控原因可读', toolGateReason('read_image', { supportsVision: false }, true).includes('图片'))

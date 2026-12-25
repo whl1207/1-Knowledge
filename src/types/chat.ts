@@ -10,6 +10,7 @@ import type { EditDiffPreview } from '@/shared/editDiff'
 import type { PtcRunPreview } from '@/types/tool'
 import type { ChatDockState } from '@/shared/chatDock'
 import type { AgentGoal } from '@/types/agent'
+import type { ApprovalPolicy, PermissionPresetId, SandboxMode } from '@/shared/permissionPolicy'
 
 /** 聊天模式（每条聊天独立）
  *  code = 旧「主页 PTC 模式」（已下线，存档载入时迁移为 agent + 内置「PTC 智能体」预设，见 home.vue loadChatsFromStorage） */
@@ -79,6 +80,9 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'system'
   content: string
   timestamp: number
+  /** 定时任务投递到目标聊天的用户消息：taskId 与发生时刻，用于执行归属与幂等对账 */
+  scheduleId?: string
+  scheduleAt?: string
   model?: string
   kbInfo?: {
     kbPath: string
@@ -233,6 +237,12 @@ export interface ChatConfig {
    * none = 关闭深度思考；low/medium/high/max = 逐级加强（不支持该档位的后端由 ai-core 自动降级）。
    */
   reasoningEffort?: 'none' | 'low' | 'medium' | 'high' | 'max'
+  /** 输入区「权限」选择器：预设把沙箱模式与审批策略捆绑；切换只影响当前聊天（对齐 DSH session pin） */
+  permissionPreset?: PermissionPresetId
+  /** 本聊天固化的沙箱模式（canonical；旧存档缺失时从全局安全策略派生一次） */
+  sandboxMode?: SandboxMode
+  /** 本聊天固化的审批策略；子代理/定时运行固定为 never */
+  approvalPolicy?: ApprovalPolicy
   kbPath?: string
   kbTopK?: number
   /** 知识库检索策略：similarity=相似度, ontology=本体, multiHop=多跳, community=社区, agentic=Agentic */

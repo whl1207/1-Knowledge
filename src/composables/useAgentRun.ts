@@ -49,6 +49,13 @@ import { agentSessionSignature } from '@/shared/agentSession'
 import { buildAgentAttachmentContext } from '@/shared/fileAttachmentContext'
 import { normalizeLlmType, resolveLlmSource, resolvePresetLlmType, resolvePresetModel } from '@/shared/llmSources'
 import { AIUtils } from '@/shared/ai-core'
+import { buildKbRetrievalOptions } from '@/shared/kbAiClient'
+import {
+  applySelectionToConfig,
+  defaultSelectionFromGlobal,
+  resolveChatPermission,
+  type PermissionSelection,
+} from '@/shared/permissionPolicy'
 import { prepareImageDataUrl } from '@/lib/image/prepareImage'
 
 export interface AgentRunDeps {
@@ -83,6 +90,15 @@ export interface AgentRunDeps {
   clearStepIndicator?: () => void
 }
 
+/** 一次运行的可选来源信息：定时任务后台续跑时必须带 scheduleId，且无人值守不能弹审批 */
+export interface AgentRunMeta {
+  scheduleId?: string
+  scheduleAt?: string
+  approvalPolicy?: 'ask' | 'never'
+  /** 后台/定时运行：不读取当前输入框的草稿附件，也不清空用户正在编辑的内容 */
+  isolatedInput?: boolean
+}
+
 export function useAgentRun(deps: AgentRunDeps) {
   const store = usestore()
   const { getCurrentChat, saveChats, scrollToBottom, scheduleAutoScroll, buildUserMessageFromUploads, inputText, currentUploads, autoScrollEnabled, skillManager, onSkillList, onSkillHelp, generateChatTitle, clearStepIndicator } = deps
@@ -106,10 +122,21 @@ export function useAgentRun(deps: AgentRunDeps) {
     agentChatUnsubs.clear()
   }
 
+  /** 读取本聊天的 pinned 权限；旧聊天首次使用时从全局安全策略固化一次（之后全局改动不影响旧聊天）。 */
+  const ensureChatPermission = (chat: Chat): PermissionSelection => {
+    const cfg: any = chat?.config || (chat.config = {} as any)
+    if (cfg.permissionPreset === undefined && cfg.sandboxMode === undefined && cfg.approvalPolicy === undefined) {
+      const def = defaultSelectionFromGlobal(store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'))
+      Object.assign(cfg, applySelectionToConfig(cfg, def))
+      return def
+    }
+    return resolveChatPermission(cfg, store.pythonSandbox)
+  }
+
   /** 从 store + 聊天配置组装 agent 循环需要的 provider 配置 */
-  const buildAgentProviderConfig = (llmType: string) => {
+  const buildAgentProviderConfig = (llmType: string, chatOverride?: Chat) => {
     const llm = store.AIconfig.llm
-    const chat = getCurrentChat()
+    const chat = chatOverride || getCurrentChat()
     let config: any = {}
     // 自定义来源：执行跟随聊天右上角绑定的来源索引（切到某自定义来源后，本聊天用该来源跑）。
     // 仅在读取的同步区间内临时 apply 该来源，用后立即恢复设置页当前激活来源，不污染全局状态。
@@ -833,6 +860,8 @@ export function useAgentRun(deps: AgentRunDeps) {
     options: AgentOptions,
     userInput: string,
     images?: Array<string | Uint8Array | ArrayBuffer>,
+    targetChat?: Chat,
+    isolatedInput?: boolean,
   ) => {
     if (!agentBridge.available) {
       const message = store.locales == 'zh'
@@ -840,16 +869,17 @@ export function useAgentRun(deps: AgentRunDeps) {
         : 'Agent Loop is unavailable in this environment'
       ElMessage.error(message)
       try {
-        const chat = getCurrentChat()
+        const chat = targetChat || getCurrentChat()
         chat.messages.push({ role: 'assistant', content: message, timestamp: Date.now() } as ChatMessage)
         saveChats()
-        scrollToBottom()
+        if (!targetChat || String(getCurrentChat()?.id || '') === String(targetChat.id || '')) scrollToBottom()
       } catch {
         /* 没有当前聊天时只提示 */
       }
       return null
     }
-    let chat = getCurrentChat()
+    let chat = targetChat || getCurrentChat()
+    const isForeground = () => !isolatedInput && String(getCurrentChat()?.id || '') === String(chatId)
     const chatId = String(chat.id)
     // 清空聊天 / 切换会话可能发生在 create 的异步间隙里：以「发起这次任务时的最后一条消息」
     // 作为锚点，异步返回后若它已不在聊天里（被清空/被替换），说明本次任务已作废，
@@ -895,6 +925,16 @@ export function useAgentRun(deps: AgentRunDeps) {
       const providerKey = String(options.provider || '')
       const modelKey = String(options.llmConfig?.model || options.config?.model || '')
       const tokenScale = getTokenScale(providerKey, modelKey)
+      // 知识库检索参数（当前模型来源 + 设置页「嵌入兜底」）：随 AgentOptions 下发给主进程
+      // kb_search / 渲染层 rendererAgent.kb_search，保证与知识库模式使用同一套嵌入配置。
+      if (!(options as any).retrieval) {
+        const kbLlm = (options as any).llmConfig || store.AIconfig.llm || {}
+        ;(options as any).retrieval = buildKbRetrievalOptions(kbLlm, {
+          providerType: options.provider,
+          providerConfig: options.config,
+          chatModel: String((options.config as any)?.model || kbLlm.model || ''),
+        })
+      }
       // 跨轮持久会话：同一个聊天复用上一条 agent 日志（工具证据 / 图片 / 先读后写观察记录都在）。
       // 配置签名不同（换模型、改系统提示/工具集）或存在待注入的评审裁决时才新建会话。
       const sessionSignature = agentSessionSignature(options)
@@ -935,7 +975,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       chat.agentSessionId = view.id
       chat.agentSessionSignature = sessionSignature
       chat.schemaVersion = 2
-      agentSessionId.value = view.id
+      if (isForeground()) agentSessionId.value = view.id
       saveChats()
       // 本消息对应的新 turn = 当前 turn + 1。resume 时 view.steps 仍是上一轮的，
       // 记录基线给 attach，避免 send 的首次 notify 把旧步骤投影进新消息。
@@ -959,7 +999,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       }
       chat.messages.push(assistantMsg)
       chat.isGenerating = true
-      scrollToBottom()
+      if (isForeground()) scrollToBottom()
       // 关键：chat.messages 内是 Vue reactive proxy；必须用数组中的响应式元素更新，
       // 否则 attachAgentToChat 里直接改 push 前的原始对象不触发依赖通知（token 计数/圆环
       // 需重开对话才刷新）。取出 push 后数组末尾的 proxy 作为更新目标。
@@ -989,7 +1029,7 @@ export function useAgentRun(deps: AgentRunDeps) {
         } as ChatMessage)
       }
       saveChats()
-      scrollToBottom()
+      if (isForeground()) scrollToBottom()
       ElMessage.error(store.locales == 'zh' ? `启动智能体失败：${e?.message || e}` : `Failed to start agent: ${e?.message || e}`)
       return null
     }
@@ -1005,16 +1045,19 @@ export function useAgentRun(deps: AgentRunDeps) {
    * - 技能已并入智能体：输入 `$技能名 任务` 时由主机解析技能并注入指令（需主机开放 skill 工具）；
    * - 会话逐轮独立（与桌面一致）：每轮新建主机会话，用本端聊天记录作为种子历史衔接上下文。
    */
-  const handleBrowserAgentMode = async (message: string) => {
-    const { content, images, fileAttachments } = buildUserMessageFromUploads(message)
-    const chat = getCurrentChat()
-    const userMessage: ChatMessage = { role: 'user', content, timestamp: Date.now(), images, fileAttachments }
+  const handleBrowserAgentMode = async (message: string, targetChat?: Chat, meta?: AgentRunMeta) => {
+    const chat = targetChat || getCurrentChat()
+    const foreground = !meta?.isolatedInput && String(getCurrentChat()?.id || '') === String(chat.id || '')
+    const { content, images, fileAttachments } = foreground ? buildUserMessageFromUploads(message) : { content: message, images: undefined, fileAttachments: undefined }
+    const userMessage: ChatMessage = { role: 'user', content, timestamp: Date.now(), images, fileAttachments, ...(meta?.scheduleId ? { scheduleId: meta.scheduleId, scheduleAt: meta.scheduleAt } : {}) }
     chat.messages.push(userMessage)
     chat.isGenerating = true
-    inputText.value = ''
-    currentUploads.value = []
-    autoScrollEnabled.value = true
-    scrollToBottom()
+    if (foreground) {
+      inputText.value = ''
+      currentUploads.value = []
+      autoScrollEnabled.value = true
+      scrollToBottom()
+    }
     saveChats()
 
     const options: AgentOptions = {
@@ -1028,7 +1071,7 @@ export function useAgentRun(deps: AgentRunDeps) {
       seedHistory: buildSeedHistory(chat),
       ...planTodoSeed(chat),
     }
-    await startAgentSessionInChat(options, withFileAttachments(content, fileAttachments), images)
+    return await startAgentSessionInChat(options, withFileAttachments(content, fileAttachments), images, chat, !!meta?.isolatedInput)
   }
 
   /**
@@ -1040,17 +1083,20 @@ export function useAgentRun(deps: AgentRunDeps) {
    *   - 其余 → 自主规划（通用 system prompt）。
    * 统一走 Agent 循环 + 统一工具注册表。
    */
-  const handleAgentLoopMode = async (message: string) => {
+  const handleAgentLoopMode = async (message: string, targetChat?: Chat, meta?: AgentRunMeta) => {
     // 先创建用户消息（确保用户输入出现在聊天中；与 handleSkillMode/handleAgentMode 一致）
-    const { content: msgContent, images, fileAttachments } = buildUserMessageFromUploads(message)
-    const userMessage: ChatMessage = { role: 'user', content: msgContent, timestamp: Date.now(), images, fileAttachments }
-    const chat = getCurrentChat()
+    const chat = targetChat || getCurrentChat()
+    const foreground = !meta?.isolatedInput && String(getCurrentChat()?.id || '') === String(chat.id || '')
+    const { content: msgContent, images, fileAttachments } = foreground ? buildUserMessageFromUploads(message) : { content: message, images: undefined, fileAttachments: undefined }
+    const userMessage: ChatMessage = { role: 'user', content: msgContent, timestamp: Date.now(), images, fileAttachments, ...(meta?.scheduleId ? { scheduleId: meta.scheduleId, scheduleAt: meta.scheduleAt } : {}) }
     chat.messages.push(userMessage)
     chat.isGenerating = true
-    inputText.value = ''
-    currentUploads.value = []
-    autoScrollEnabled.value = true
-    scrollToBottom()
+    if (foreground) {
+      inputText.value = ''
+      currentUploads.value = []
+      autoScrollEnabled.value = true
+      scrollToBottom()
+    }
     saveChats()
 
     // 技能库引导：确保按当前 store.skillsPath 加载（含主进程 skillService 根目录），
@@ -1084,7 +1130,7 @@ export function useAgentRun(deps: AgentRunDeps) {
     }
     const userInput = intent.kind === 'skill' && intent.rest ? intent.rest : message
     const llmType = chat.config.llmType || store.AIconfig.llm.type
-    const { provider, config, llmConfig } = buildAgentProviderConfig(llmType)
+    const { provider, config, llmConfig } = buildAgentProviderConfig(llmType, chat)
 
     // 已启用的 MCP 服务（设置 → MCP 服务中 enabled !== false 的）→ mcp_call 工具上下文（serverId + 配置）
     const activeMcpServers = getActiveMcpServers()
@@ -1111,7 +1157,8 @@ export function useAgentRun(deps: AgentRunDeps) {
           tools: store.agentTools === null ? undefined : store.agentTools,
           seedHistory: buildSeedHistory(chat),
           ...planTodoSeed(chat),
-          sandboxMode: store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'),
+          sandboxMode: ensureChatPermission(chat).sandboxMode,
+          approvalPolicy: ensureChatPermission(chat).approvalPolicy,
         }),
         // 循环轮数：唯一数据源 = 「智能体预设 → 通用智能体」的 store.generalAgentMaxSteps
         maxSteps: normalizeAgentMaxSteps(store.generalAgentMaxSteps),
@@ -1151,14 +1198,16 @@ export function useAgentRun(deps: AgentRunDeps) {
         maxSteps: normalizeAgentMaxSteps(store.generalAgentMaxSteps),
         seedHistory: buildSeedHistory(chat),
         ...planTodoSeed(chat),
-        sandboxMode: store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'),
+        sandboxMode: ensureChatPermission(chat).sandboxMode,
+        approvalPolicy: ensureChatPermission(chat).approvalPolicy,
         disabledSkills: store.disabledSkills || [],
         // MCP 配置（mcp_call 工具读取）：智能体模式自动携带已启用的 MCP 服务
         mcpServerIds: activeMcpServers.map((s: any) => s.id),
         mcpServerConfigs: activeMcpServers,
       }
     }
-    await startAgentSessionInChat(options, withFileAttachments(userInput, fileAttachments), images)
+    if (meta?.approvalPolicy) options.approvalPolicy = meta.approvalPolicy
+    return await startAgentSessionInChat(options, withFileAttachments(userInput, fileAttachments), images, chat, !!meta?.isolatedInput)
   }
 
   /** 技能模式（新路径）：技能指令组装为 systemPrompt，由 agent 循环驱动 */
@@ -1188,7 +1237,8 @@ export function useAgentRun(deps: AgentRunDeps) {
         llmConfig,
         userInput,
         tools: store.agentTools === null ? undefined : store.agentTools,
-        sandboxMode: store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'),
+        sandboxMode: ensureChatPermission(chat).sandboxMode,
+        approvalPolicy: ensureChatPermission(chat).approvalPolicy,
         // 循环轮数：技能模式同样只用唯一数据源（不再落回写死的 20）
         maxSteps: normalizeAgentMaxSteps(store.generalAgentMaxSteps),
       }),
@@ -1239,14 +1289,15 @@ export function useAgentRun(deps: AgentRunDeps) {
    */
   const buildPresetToolGateEnv = (caps: any, preset: any, chat: any) => {
     const llmType = String(preset?.llmType || store.AIconfig.llm.type || '')
-    const { provider, config } = buildAgentProviderConfig(llmType)
+    const { provider, config } = buildAgentProviderConfig(llmType, chat)
     const model = String(chat?.config?.model || preset?.model || config?.model || '')
     const mcpIds: string[] = Array.isArray(caps?.mcpServerIds)
       ? caps.mcpServerIds
       : (caps?.mcpServerId ? [caps.mcpServerId] : [])
     return {
       supportsVision: modelSupportsVision(provider, model),
-      sandboxMode: store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'),
+      sandboxMode: ensureChatPermission(chat).sandboxMode,
+      approvalPolicy: ensureChatPermission(chat).approvalPolicy,
       hasKnowledge: Array.isArray(caps?.knowledgeBaseFiles) && caps.knowledgeBaseFiles.length > 0,
       hasMcpServers: !!caps?.mcpAccess && mcpIds.length > 0,
       interactive: true,
@@ -1264,16 +1315,19 @@ export function useAgentRun(deps: AgentRunDeps) {
    * 能力槽映射为工具白名单，kbPaths = 预设关联知识库，走 agent 循环执行
    * （替代原渲染进程 5 轮 ReAct 循环；工具执行在统一注册表 + 主进程）。
    */
-  const handleAgentPresetMode = async (message: string, preset: any) => {
-    const { content: msgContent, images, fileAttachments } = buildUserMessageFromUploads(message)
-    const userMessage: ChatMessage = { role: 'user', content: msgContent, timestamp: Date.now(), images, fileAttachments }
-    const chat = getCurrentChat()
+  const handleAgentPresetMode = async (message: string, preset: any, targetChat?: Chat, meta?: AgentRunMeta) => {
+    const chat = targetChat || getCurrentChat()
+    const foreground = !meta?.isolatedInput && String(getCurrentChat()?.id || '') === String(chat.id || '')
+    const { content: msgContent, images, fileAttachments } = foreground ? buildUserMessageFromUploads(message) : { content: message, images: undefined, fileAttachments: undefined }
+    const userMessage: ChatMessage = { role: 'user', content: msgContent, timestamp: Date.now(), images, fileAttachments, ...(meta?.scheduleId ? { scheduleId: meta.scheduleId, scheduleAt: meta.scheduleAt } : {}) }
     chat.messages.push(userMessage)
     chat.isGenerating = true
-    inputText.value = ''
-    currentUploads.value = []
-    autoScrollEnabled.value = true
-    scrollToBottom()
+    if (foreground) {
+      inputText.value = ''
+      currentUploads.value = []
+      autoScrollEnabled.value = true
+      scrollToBottom()
+    }
     saveChats()
 
     // system prompt 组装：统一交给 @/lib/agent/promptContext（与批量/集群/工作流节点同一实现）
@@ -1320,7 +1374,7 @@ export function useAgentRun(deps: AgentRunDeps) {
     // 此后右上角再改动即改聊天配置，智能体执行使用变化后的来源/模型（预设字段仅作回退）。
     // 预设「跟随默认」时聊天配置里没有具体值 → 直接读全局当前来源与模型（换来源后自动跟上）。
     const llmType = chat.config.llmType || resolvePresetLlmType(preset, store) || store.AIconfig.llm.type
-    const { provider, config, llmConfig } = buildAgentProviderConfig(llmType)
+    const { provider, config, llmConfig } = buildAgentProviderConfig(llmType, chat)
     // 模型：非跟随档用预设自己的模型；跟随档留空（由该来源配置里的模型兜底）
     const presetModel = resolvePresetModel(preset)
     if (presetModel) config.model = presetModel
@@ -1344,10 +1398,12 @@ export function useAgentRun(deps: AgentRunDeps) {
       // 预设默认继承聊天上下文；可在预设配置中关闭
       seedHistory: preset.seedHistory !== false ? buildSeedHistory(chat) : undefined,
       ...planTodoSeed(chat),
-      sandboxMode: store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'),
+      sandboxMode: ensureChatPermission(chat).sandboxMode,
+      approvalPolicy: ensureChatPermission(chat).approvalPolicy,
       disabledSkills: store.disabledSkills || [],
     }
-    await startAgentSessionInChat(options, withFileAttachments(msgContent, fileAttachments), images)
+    if (meta?.approvalPolicy) options.approvalPolicy = meta.approvalPolicy
+    return await startAgentSessionInChat(options, withFileAttachments(msgContent, fileAttachments), images, chat, !!meta?.isolatedInput)
   }
 
   /**

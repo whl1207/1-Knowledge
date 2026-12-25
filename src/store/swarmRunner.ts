@@ -29,6 +29,8 @@ import { applyToolPresentation } from '@/lib/agent/presentation'
 import { presetPresentation } from '@/lib/agent/ptc'
 import { resolveAgentMaxSteps } from '@/shared/agent-loop-rounds'
 import { resolveLlmSource } from '@/shared/llmSources'
+import { resolveChatPermission } from '@/shared/permissionPolicy'
+import { chatsRef } from '@/store/chats'
 
 import type { AgentOptions } from '@/types/agent'
 import type { SwarmAgent, SwarmAgentRunState, SwarmRunMode } from '@/types/swarm'
@@ -516,7 +518,9 @@ async function executeAgent(agentIdx: number, prompt: string, opts: AgentRunOpts
     }
   }
 
-  // agentBridge 主进程 agent 循环
+  // agentBridge 主进程 agent 循环：成员沿用当前群聊固化的权限（DSH 的子代理权限快照同口径）
+  const swarmChat: any = (chatsRef.value || []).find((c: any) => String(c?.id) === String(swarmRunChatId.value || ''))
+  const perm = resolveChatPermission(swarmChat?.config, store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'))
   let view: AgentSessionView
   try {
     const sysContent = isGeneric
@@ -556,7 +560,8 @@ async function executeAgent(agentIdx: number, prompt: string, opts: AgentRunOpts
       mcpServerIds: mcp?.ids,
       mcpServerConfigs: mcp?.configs,
       mcpEquipmentIds: mcp?.equipmentIds,
-      sandboxMode: store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'),
+      sandboxMode: perm.sandboxMode,
+      approvalPolicy: perm.approvalPolicy,
       scope,
       // 循环轮数：预设自带轮数为唯一例外，其余（含通用/自定义成员）一律用唯一数据源（不再写死 20）
       maxSteps: resolveAgentMaxSteps(memberPreset?.maxSteps, store.generalAgentMaxSteps),

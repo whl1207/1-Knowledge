@@ -227,6 +227,7 @@ const HEAD_ONLY_TOOLS = new Set<string>([
   'list_dir',
   'search_files',
   'kb_search',
+  'kb_search_keyword',
   'web_search',
   'read_file',
 ])
@@ -245,6 +246,7 @@ const CONTINUATION_HINTS: Record<string, string> = {
   list_dir: '列表已被截断：目录条目过多。请改用 search_files 按文件名 / 后缀精确检索，或缩小到子目录再列。',
   search_files: '结果已被截断：命中过多。请收窄 pattern（更具体的正则 / 后缀过滤）后重试。',
   kb_search: '命中片段已被截断：请缩小问题范围、换更具体的关键词，或减少 topK 后重新检索。',
+  kb_search_keyword: '关键词命中片段已被截断：请换更精确的词、减少 topK，或缩小知识库范围后重试。',
   web_search: '搜索结果已被截断：请换更精确的查询词，或直接用 web_fetch 打开最相关的那一条。',
   web_fetch: '正文已被截断（只保留了开头与结尾）。需要中间部分时，改用更具体的 URL / 站内检索定位后再抓取。',
   run_code: '输出已被截断（只保留了开头与结尾）。需要完整数据时，请让代码只 print 结论 / 汇总行，或把完整结果写进文件后再读取。',

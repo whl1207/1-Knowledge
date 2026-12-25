@@ -24,6 +24,8 @@ import { SKILL_AGENT_DEFAULT_TOOLS } from '@/lib/agent/skill'
 import { getSkillManager } from '@/services/agentSkills'
 import { resolveAgentMaxSteps } from '@/shared/agent-loop-rounds'
 import { normalizeLlmType, resolveLlmSource, resolvePresetLlmType, resolvePresetModel } from '@/shared/llmSources'
+import { buildKbRetrievalOptions } from '@/shared/kbAiClient'
+import { defaultSelectionFromGlobal } from '@/shared/permissionPolicy'
 
 /** 调用方（节点 / 任务）级的模型覆盖；`provider` 为空 = 跟随预设，其次跟随全局 */
 export interface AgentModelOverride {
@@ -80,6 +82,7 @@ function splitProvider(provider: string): { type: string; customIndex?: number }
 export async function buildPresetAgentOptions(input: PresetAgentOptionsInput): Promise<PresetAgentOptionsResult> {
   const store: any = input.store || {}
   const llm: any = store.AIconfig?.llm || {}
+  const perm = defaultSelectionFromGlobal(store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'))
   const preset: any = input.preset || null
   const caps: any = preset?.capabilities || input.capabilities || {}
 
@@ -163,10 +166,17 @@ export async function buildPresetAgentOptions(input: PresetAgentOptionsInput): P
     scope: input.scope,
     kbPaths: Array.isArray(caps.knowledgeBaseFiles) ? caps.knowledgeBaseFiles : [],
     kbTopK: typeof preset?.kbTopK === 'number' ? preset.kbTopK : 5,
+    // 知识库检索沿用本次运行的模型来源 + 设置页「嵌入兜底」（工作流/批量/集群与主页同一口径）
+    retrieval: buildKbRetrievalOptions(llm, {
+      providerType: type,
+      providerConfig: config,
+      chatModel: String(config.model || llm.model || ''),
+    }),
     mcpServerIds: mcpIds,
     mcpServerConfigs: mcpServers,
     mcpEquipmentIds: caps.mcpEquipmentIds || undefined,
-    sandboxMode: store.pythonSandbox || (store.TrustedPython ? 'trusted' : 'safe'),
+    sandboxMode: perm.sandboxMode,
+    approvalPolicy: perm.approvalPolicy,
     disabledSkills,
     maxSteps: resolveAgentMaxSteps(input.maxSteps ?? preset?.maxSteps, store.generalAgentMaxSteps),
     // 单次运行（工作流节点 / 批量）没有聊天上下文可继承，因此不传 seedHistory

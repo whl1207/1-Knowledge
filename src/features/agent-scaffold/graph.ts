@@ -85,7 +85,7 @@ const TEXT_ZH = {
   steps: '过程步骤', sourceVisits: '信源访问', mcpCalls: 'MCP 调用',
   statuses: STATUS_TEXT,
   kinds: { web: '网页', file: '本地文件', search: '联网搜索', kb: '知识库检索' } as Record<string, string>,
-  actions: { read_file: '读取', web_fetch: '抓取', web_search: '搜索', search_files: '查找', kb_search: '检索' } as Record<string, string>,
+  actions: { read_file: '读取', web_fetch: '抓取', web_search: '搜索', search_files: '查找', kb_search: '语义检索', kb_search_keyword: '关键词检索' } as Record<string, string>,
 }
 const TEXT_EN: typeof TEXT_ZH = {
   status: 'Status', depth: 'Depth', links: 'Links found', error: 'Error', result: 'Result',
@@ -96,7 +96,7 @@ const TEXT_EN: typeof TEXT_ZH = {
   steps: 'Steps', sourceVisits: 'Sources visited', mcpCalls: 'MCP calls',
   statuses: { completed: 'Completed', running: 'Running', failed: 'Failed', pending: 'Pending', skipped: 'Skipped' },
   kinds: { web: 'Web page', file: 'Local file', search: 'Web search', kb: 'KB search' },
-  actions: { read_file: 'read', web_fetch: 'fetch', web_search: 'search', search_files: 'find', kb_search: 'retrieve' },
+  actions: { read_file: 'read', web_fetch: 'fetch', web_search: 'search', search_files: 'find', kb_search: 'semantic retrieve', kb_search_keyword: 'keyword retrieve' },
 }
 /** 取当前界面语言的图谱文案 */
 export const graphText = (zh: boolean) => (zh ? TEXT_ZH : TEXT_EN)
@@ -235,6 +235,7 @@ const ACCESS_TOOLS: Record<string, AccessToolSpec> = {
   web_search: { kind: 'search', keys: ['query', 'q'] },
   search_files: { kind: 'search', keys: ['query', 'pattern'] },
   kb_search: { kind: 'kb', keys: ['query'] },
+  kb_search_keyword: { kind: 'kb', keys: ['query'] },
 }
 
 const ACCESS_KIND_COLOR: Record<string, PipelineGraphNode['color']> = {

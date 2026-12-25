@@ -24,7 +24,7 @@ export interface ScheduleTarget {
     agentPresetId?: string
     agentPresetName?: string
     /** 快捷：'normal' 表示普通对话（不开智能体模式） */
-    agentMode?: 'agent' | 'normal'
+    agentMode?: 'agent' | 'normal' | 'agent2' | 'skill'
     sandboxMode?: 'safe' | 'workspace' | 'trusted'
   }
   title?: string
@@ -147,6 +147,15 @@ export const pendingScheduleDeliveries = () =>
 
 export const ackScheduleDelivery = (input: { taskId: string; scheduledAt: string; chatId?: string }) =>
   invoke<ServiceResult<{ task: ScheduleTask }>>('schedule:ack', input)
+
+export const reportScheduleExecution = (input: {
+  taskId: string
+  scheduledAt: string
+  chatId?: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  summary?: string
+  error?: string
+}) => invoke<ServiceResult<{ task: ScheduleTask }>>('schedule:reportExecution', input)
 
 export const deleteInactiveSchedules = () => invoke<{ removed: number }>('schedule:deleteInactive')
 

@@ -20,7 +20,7 @@ import * as PDFJS from 'pdfjs-dist/legacy/build/pdf.mjs'
 import xlsx from 'xlsx'
 import { toolRegistry, defineTool } from '@/shared/toolRegistry'
 import type { ToolResult, ToolExecutionContext } from '@/types/tool'
-import type { SubagentCatalogEntry, SubagentCatalogSnapshot } from '@/shared/subagentCatalog'
+import type { SubagentCatalogSnapshot } from '@/shared/subagentCatalog'
 import * as chatStore from './chat-store'
 import {
   createTask as createScheduledTask,
@@ -43,8 +43,11 @@ import {
 } from './shell-service'
 import { renderShellText } from '@/shared/shellText'
 import { logInfo } from './log'
-import { resolvePolicy, isShellAllowed } from './sandbox-policy'
+import { resolvePolicy, isShellAllowed, checkWritablePath, fileToolEnforcementReport, shellEnforcementReport, ptcEnforcementReport, type SandboxPolicy, type EnforcementReport } from './sandbox-policy'
 import { retrieveKnowledge } from '@/shared/kbRetrieval'
+import { buildKbRetrievalOptions } from '@/shared/kbAiClient'
+import { requestApproval } from './approval-service'
+import { subagentManager, buildResumeSpec } from './subagent-manager'
 import { keywordSearchBlocks } from '@/services/learningSearch'
 import { isBotChallengePage, extractDoiFromUrl, fetchDoiViaCrossref } from '@/shared/webFetchHelpers'
 import { htmlToMarkdown } from '@/shared/htmlToMarkdown'
@@ -696,9 +699,51 @@ async function readFile(input: any, ctx: ToolExecutionContext): Promise<ToolResu
 
 /** agent 单次写入不再设字节上限（对齐 DSH：写入工具不做人为截断）；仍保留暂存/回滚与读后写门禁。 */
 
+/** 从本次工具上下文解析统一沙箱策略：会话/一次性执行授权的优先级由 ctx 携带。 */
+function sandboxPolicyForTool(ctx: ToolExecutionContext): SandboxPolicy {
+  const grant: any = (ctx as any).executionPermission
+  return resolvePolicy((ctx as any).sandboxMode, {
+    workspaceRoot: (ctx as any).workspaceRoot || ctx.cwd,
+    additionalWritableRoots: Array.isArray((ctx as any).additionalWritableRoots) ? (ctx as any).additionalWritableRoots : undefined,
+    source: grant ? 'execution-grant' : 'session',
+    grant,
+  })
+}
+
+/** 内置文件写操作统一入口：越界/只读 fail-closed，错误中说明真实后端不是 OS 沙箱。 */
+function fileWritePolicyError(ctx: ToolExecutionContext, abs: string): { error: ToolResult; policy: SandboxPolicy } | { policy: SandboxPolicy } {
+  const policy = sandboxPolicyForTool(ctx)
+  const checked = checkWritablePath(policy, abs)
+  if (checked.ok) return { policy }
+  return {
+    policy,
+    error: {
+      ok: false,
+      code: 'SANDBOX_DENIED',
+      error: `${checked.reason || '路径不在可写范围'}。当前模式 ${policy.mode}（app-path-policy，仅内置文件工具层强制；可双击输入区权限卡片切换，或在获得批准后重试）。`,
+    },
+  }
+}
+
+/** 给成功的文件工具结果附加真实 enforcement 报告（不改原有 value 字段）。 */
+function withFileEnforcementReport<A extends any[]>(handler: (...args: A) => Promise<ToolResult> | ToolResult) {
+  return async (...args: A): Promise<ToolResult> => {
+    const res = await handler(...args)
+    const ctx = args[1] as ToolExecutionContext | undefined
+    if (!res.ok || !ctx) return res
+    const report = fileToolEnforcementReport(sandboxPolicyForTool(ctx))
+    if (res.value && typeof res.value === 'object' && !Array.isArray(res.value)) {
+      return { ...res, value: { ...(res.value as any), enforcementReport: report } }
+    }
+    return res
+  }
+}
+
 async function writeFile(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
   const abs = resolveWithinCwd(String(input?.path ?? ''), ctx)
   if (!abs) return { ok: false, error: '路径越界或缺失（path 参数必填）' }
+  const filePerm = fileWritePolicyError(ctx, abs)
+  if ('error' in filePerm) return filePerm.error
   const content = String(input?.content ?? '')
   const rawPath = String(input?.path ?? '')
   const bytes = Buffer.byteLength(content, 'utf8')
@@ -1054,6 +1099,8 @@ async function replaceInFile(input: any, ctx: ToolExecutionContext): Promise<Too
   const newRaw = String(input?.new_string ?? '')
   const abs = resolveWithinCwd(rawPath, ctx)
   if (!abs) return { ok: false, error: '路径越界或缺失（path 参数必填）' }
+  const filePerm = fileWritePolicyError(ctx, abs)
+  if ('error' in filePerm) return filePerm.error
   const denied = checkMutationObserved(abs, ctx, '修改')
   if (denied) return { ok: false, error: denied }
   const rd = readTextFileForEdit(rawPath, abs)
@@ -1176,6 +1223,8 @@ async function multiReplace(input: any, ctx: ToolExecutionContext): Promise<Tool
     if (!oldRaw) return { ok: false, error: `第 ${i + 1} 条：old_string 不能为空` }
     const abs = resolveWithinCwd(rawPath, ctx)
     if (!abs) return { ok: false, error: `第 ${i + 1} 条：路径越界或缺失: ${rawPath}` }
+    const filePerm = fileWritePolicyError(ctx, abs)
+    if ('error' in filePerm) return { ...filePerm.error, error: `第 ${i + 1} 条：${filePerm.error.error || ''}` }
     const denied = checkMutationObserved(abs, ctx, '修改')
     if (denied) return { ok: false, error: denied }
     let state = fileCache.get(abs)
@@ -1445,6 +1494,16 @@ async function applyPatch(input: any, ctx: ToolExecutionContext): Promise<ToolRe
       }
     } catch (e: any) {
       return fail(e?.message || String(e), i)
+    }
+  }
+
+  // 整包预检的最后一道门：所有目标（move 的源与目标）都必须在本次策略可写范围内，
+  // 任意一个越界整包不写（与“先读后写/版本校验”同属预检阶段）。
+  for (let i = 0; i < plans.length; i++) {
+    const p: any = plans[i]
+    for (const target of [p.abs, p.absTo].filter(Boolean)) {
+      const checked = fileWritePolicyError(ctx, String(target))
+      if ('error' in checked) return { ...checked.error, error: `第 ${i + 1} 个操作：${checked.error.error || ''}` }
     }
   }
 
@@ -1738,6 +1797,7 @@ function shellResultValue(
       stderr: res.stderr,
       executionTime: res.executionTime,
       sandbox: meta.policy,
+      enforcementReport: shellEnforcementReport(meta.policy),
       ...(meta.extra || {}),
       modelText: renderShellText({
         ...res,
@@ -1756,42 +1816,53 @@ async function escalateShellOnce(
   input: any,
   ctx: ToolExecutionContext,
   command: string,
-): Promise<{ ok: true } | { ok: false; result: ToolResult }> {
-  const policy = resolvePolicy((ctx as any).sandboxMode, { workspaceRoot: ctx.cwd })
+): Promise<{ ok: true; policy: SandboxPolicy } | { ok: false; result: ToolResult }> {
+  const policy = sandboxPolicyForTool(ctx)
   const denied = (extra: string): { ok: false; result: ToolResult } => ({
     ok: false,
     result: {
       ok: false,
       code: 'SANDBOX_DENIED',
-      error: `shell 执行被沙箱策略拒绝：当前模式 ${policy.mode}（enforcement: ${policy.enforcement}）。${extra}`,
+      error: `shell 执行被策略拒绝：当前模式 ${policy.mode}。${extra}`,
     },
   })
   const wantsEscalate = String(input?.sandbox_permissions ?? '').trim() === 'escalate'
   const justification = String(input?.justification ?? '').trim()
+  if ((Number((ctx as any).swarmDepth) || 0) > 0) {
+    return denied('子代理的权限在启动时已固定，不能从子会话内部请求提权；请把需要的权限/限制汇报给父代理处理。')
+  }
   if (!wantsEscalate || !justification) {
     return denied(
-      '仅「完全访问（trusted）」模式允许执行 shell。若确实需要执行，可带 sandbox_permissions:"escalate" 与 justification 重新调用——确认后只会放行这一条命令；也可在「设置 → 通用 → 其他 → 安全策略」切换模式。',
+      '当前权限不允许直接执行 shell。若确实需要执行，可带 sandbox_permissions:"escalate" 与 justification 重新调用——确认后只会放行这一条命令；也可点输入区的权限卡片切换模式。',
     )
   }
   if (!ctx.agentId) {
     return denied('升权需要向用户确认，但当前不在 agent 会话内，无法发起确认。')
   }
   try {
-    const answers = await requestQuestions(ctx.agentId, [
-      {
-        id: 'shell-escalate',
-        header: '执行 shell 命令',
-        question: `智能体请求在「${policy.mode}」模式下执行一条 shell 命令：\n\n${command.slice(0, 800)}\n\n理由：${justification.slice(0, 400)}\n\n是否允许本次执行？（只放行这一条）`,
-        options: [
-          { label: '允许执行', description: '仅本次命令，执行后策略不变' },
-          { label: '拒绝', description: '本次不执行' },
-        ],
-      },
-    ])
-    if (Array.isArray(answers) && answers[0]?.selected?.includes('允许执行')) return { ok: true }
+    const approval = await requestApproval({
+      agentId: ctx.agentId,
+      tool: 'shell',
+      reason: justification,
+      title: '执行 shell 命令',
+      question: `智能体请求在「${policy.mode}」模式下执行一条 shell 命令：\n\n${command.slice(0, 800)}\n\n理由：${justification.slice(0, 400)}\n\n是否允许本次执行？（只放行这一条）`,
+      policy: (ctx as any).approvalPolicy === 'never' ? 'never' : undefined,
+      signal: ctx.signal,
+    })
+    if (approval.outcome === 'allowed') {
+      return {
+        ok: true,
+        policy: resolvePolicy('danger-full-access', {
+          workspaceRoot: (ctx as any).workspaceRoot || ctx.cwd,
+          source: 'execution-grant',
+          grant: { tool: 'shell', requestId: approval.requestId, expires: 'call-end' },
+        }),
+      }
+    }
+    const label = approval.outcome === 'rejected' ? '审批被拒绝' : approval.outcome === 'cancelled' ? '审批已取消' : '审批不可用'
     return {
       ok: false,
-      result: { ok: false, code: 'SANDBOX_DENIED', error: '用户拒绝了本次 shell 执行（一次性升权未获批准）。' },
+      result: { ok: false, code: 'SANDBOX_DENIED', error: `${label}（${approval.requestId}）：${approval.message || '本次 shell 执行未获批准'}。` },
     }
   } catch (e: any) {
     return denied(`未能获得用户确认：${e?.message || String(e)}`)
@@ -1811,11 +1882,12 @@ async function runShell(input: any, ctx: ToolExecutionContext): Promise<ToolResu
   if (!command.trim()) return { ok: false, error: 'command 参数必填', code: 'INVALID_ARGS' }
 
   // shell 是最高危执行面：统一策略解析，仅 trusted 放行；不然走一次性升权（用户确认）
-  const policy = resolvePolicy((ctx as any).sandboxMode, { workspaceRoot: ctx.cwd })
+  let policy = sandboxPolicyForTool(ctx)
   if (!isShellAllowed(policy)) {
     const escalated = await escalateShellOnce(input, ctx, command)
     // tsconfig.node.json 未开 strict：按字段是否存在收窄
     if ('result' in escalated) return escalated.result
+    policy = escalated.policy
   }
 
   // 方言：Windows 默认 PowerShell（与 DSH 一致），POSIX 默认 sh；可用 shell 参数指定
@@ -1869,6 +1941,7 @@ async function runShell(input: any, ctx: ToolExecutionContext): Promise<ToolResu
         jobId: job.id,
         status: 'running',
         sandbox: policy,
+        enforcementReport: shellEnforcementReport(policy),
         modelText: `started background job ${job.id}\n（用 job_output(job_id="${job.id}") 读取输出，job_kill(job_id="${job.id}") 停止）`,
       },
     }
@@ -1931,10 +2004,51 @@ async function runShell(input: any, ctx: ToolExecutionContext): Promise<ToolResu
       timedOut: true,
       status: 'running',
       sandbox: policy,
+      enforcementReport: shellEnforcementReport(policy),
       modelText: `${partial}\n[still running after ${timeoutMs}ms; moved to background job ${job.id}]\n`
         + `（用 job_output(job_id="${job.id}") 继续读取输出，job_kill(job_id="${job.id}") 停止）`,
     },
   }
+}
+
+/**
+ * run_code（PTC）的执行级提权：获批后只把本次程序的执行上下文切到 trusted，
+ * tools.* 子调用共享这份临时上下文（DSH 0.4：run_code 的沙箱提权沿继承调用传递），
+ * 程序结束即失效，不修改会话/全局 sandboxMode。子代理同样不能自行提权。
+ */
+async function runCodeWithExecutionApproval(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const wantsEscalate = String(input?.sandbox_permissions ?? '').trim() === 'escalate'
+  const policy = sandboxPolicyForTool(ctx)
+  const attach = (res: ToolResult, p: SandboxPolicy): ToolResult => {
+    if (!res.ok) return res
+    return res.value && typeof res.value === 'object'
+      ? { ...res, value: { ...(res.value as any), enforcementReport: ptcEnforcementReport(p) } }
+      : res
+  }
+  if (!wantsEscalate || policy.mode === 'danger-full-access') return attach(await runCodeHandler(input, ctx), policy)
+  if ((Number((ctx as any).swarmDepth) || 0) > 0) {
+    return { ok: false, code: 'SANDBOX_DENIED', error: '子代理的权限在启动时已固定，不能从子会话内部请求 run_code 提权；请把权限需求汇报给父代理。' }
+  }
+  const justification = String(input?.justification ?? '').trim()
+  if (!justification) {
+    return { ok: false, code: 'SANDBOX_DENIED', error: '申请 run_code 提权需要 justification（向用户说明为什么本次程序需要更高权限）。' }
+  }
+  const approval = await requestApproval({
+    agentId: ctx.agentId,
+    tool: 'run_code',
+    reason: justification,
+    title: '为本次程序申请提权',
+    question: `智能体请求在「${policy.mode}」模式下执行一段程序并获得本次程序级提权：\n\n程序摘要：${String(input?.description || '').slice(0, 300)}\n\n理由：${justification.slice(0, 400)}\n\n批准后仅本次 run_code 程序及其内部工具调用生效，程序结束即失效；是否允许？`,
+    policy: (ctx as any).approvalPolicy === 'never' ? 'never' : undefined,
+    signal: ctx.signal,
+  })
+  if (approval.outcome !== 'allowed') {
+    const label = approval.outcome === 'rejected' ? '审批被拒绝' : approval.outcome === 'cancelled' ? '审批已取消' : '审批不可用'
+    return { ok: false, code: 'SANDBOX_DENIED', error: `${label}（${approval.requestId}）：${approval.message || '本次程序未获提权'}。` }
+  }
+  // 浅拷贝 ctx（不改原对象）：buildSdkRuntime 捕获的 execCtx 与所有 tools.* 子调用都沿用本次临时权限。
+  const programCtx = { ...ctx, sandboxMode: 'danger-full-access', executionPermission: { tool: 'run_code', requestId: approval.requestId, expires: 'execution-end' } }
+  return attach(await runCodeHandler(input, programCtx), sandboxPolicyForTool(programCtx))
 }
 
 /** 知识库切片内存缓存（关键词兜底用；按 mtime 失效，最多留 4 个库） */
@@ -1985,6 +2099,27 @@ async function kbSearch(input: any, ctx: ToolExecutionContext): Promise<ToolResu
   const allBlocks: any[] = []
   let ragContext = ''
   let lastError = ''
+  let semanticUsed = false
+  let keywordFallbackUsed = false
+  // 检索参数：主进程 Agent 上下文里有 provider / config / llmConfig（含 embeddingFallback），
+  // 缺省时即时从当前运行配置推导，不再落回“固定 ollama 默认”，确保与知识库模式使用同一套
+  // 嵌入模型与兜底配置。显式下发的 ctx.retrieval 仍可覆盖（忽略 undefined 占位）。
+  const llmConfig: any = (ctx as any).llmConfig && typeof (ctx as any).llmConfig === 'object'
+    ? (ctx as any).llmConfig
+    : {}
+  const derivedRetrieval = buildKbRetrievalOptions(llmConfig, {
+    providerType: String((ctx as any).provider || llmConfig.type || 'ollama'),
+    providerConfig: (ctx as any).config,
+    chatModel: String((ctx as any).config?.model || llmConfig.model || ''),
+  })
+  const explicitRetrieval: Record<string, any> = {}
+  const rawRetrieval = (ctx as any)?.retrieval
+  if (rawRetrieval && typeof rawRetrieval === 'object') {
+    for (const [key, value] of Object.entries(rawRetrieval)) {
+      if (value !== undefined) explicitRetrieval[key] = value
+    }
+  }
+  const retrievalOptions = { ...derivedRetrieval, ...explicitRetrieval }
   for (const kbPath of explicitPaths) {
     const kbName = String(kbPath).split(/[/\\]/).pop() || String(kbPath)
     if (kbFilter && kbName !== kbFilter && String(kbPath) !== kbFilter) continue
@@ -1993,20 +2128,22 @@ async function kbSearch(input: any, ctx: ToolExecutionContext): Promise<ToolResu
     const keywordFallback = (reason: string) => {
       const kw = keywordSearchBlocks(query, loadKbBlocksForKeyword(kbPath), topK)
       if (!kw.length) return false
+      keywordFallbackUsed = true
       allBlocks.push(...kw)
       ragContext += `【知识库：${kbName}】（${reason}；已退回关键词匹配）\n${kw.map(b => String(b.content)).join('\n')}\n`
       return true
     }
     try {
       const result = await retrieveKnowledge(query, kbPath, {
-        // 来源 / 嵌入兜底 / 检索策略由调用方（渲染进程）下发；缺省时退回 ollama 默认（兼容旧调用）
-        ...(((ctx as any)?.retrieval as any) || {}),
+        // 当前模型来源 / 嵌入兜底由运行上下文即时推导；显式 ctx.retrieval 可覆盖
+        ...retrievalOptions,
         topK,
         debug: !!input?.debug,
         missingModelStrategy: 'fallback',
       } as any)
       const blocks = (result as any)?.relevantBlocks || []
       if (Array.isArray(blocks) && blocks.length > 0) {
+        semanticUsed = true
         allBlocks.push(...blocks)
         if ((result as any)?.context) ragContext += `【知识库：${kbName}】\n${(result as any).context}\n`
       } else if (!keywordFallback('向量检索无结果')) {
@@ -2034,12 +2171,67 @@ async function kbSearch(input: any, ctx: ToolExecutionContext): Promise<ToolResu
     value: {
       query,
       kbPaths: explicitPaths,
+      mode: semanticUsed ? (keywordFallbackUsed ? 'semantic+keyword-fallback' : 'semantic') : 'keyword-fallback',
       count: allBlocks.length,
       context: preview,
       blocks: allBlocks.slice(0, 10),
       debug: (input as any)?.debug ? allBlocks : undefined,
       // 纯文本通道：context 里已经带【知识库：…】分组，直接给模型，免得 JSON 转义整段正文
       modelText: `检索「${query}」（${allBlocks.length} 段相关切片）\n${preview}`,
+    },
+  }
+}
+
+/**
+ * 关键词检索（独立工具）：不调用嵌入模型，使用本地 BM25/关键词匹配。
+ * 与 kb_search 的区别：kb_search 是语义检索（嵌入模型优先，失败自动兜底到关键词）；
+ * 本工具可由模型显式选择，适合精确术语、型号、代码、编号等字面匹配场景。
+ */
+async function kbSearchKeyword(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
+  const query = String(input?.query ?? '').trim()
+  if (!query) return { ok: false, error: 'query 参数必填' }
+  const explicitPaths = input?.kbPath
+    ? [String(input.kbPath)]
+    : Array.isArray(input?.kbPaths) && input.kbPaths.length
+      ? input.kbPaths.map(String)
+      : Array.isArray(ctx.kbPaths) && ctx.kbPaths.length
+        ? ctx.kbPaths.map(String)
+        : []
+  if (explicitPaths.length === 0) return { ok: false, error: '未指定知识库（kbPath/kbPaths，或预设关联的知识库）' }
+  const kbFilter = typeof input?.kb === 'string' && input.kb.trim() ? input.kb.trim() : undefined
+  const topK = Math.max(
+    1,
+    Math.min(20, typeof input?.topK === 'number' ? input.topK : typeof ctx.kbTopK === 'number' ? ctx.kbTopK : 5),
+  )
+
+  const allBlocks: any[] = []
+  let ragContext = ''
+  for (const kbPath of explicitPaths) {
+    const kbName = String(kbPath).split(/[/\\]/).pop() || String(kbPath)
+    if (kbFilter && kbName !== kbFilter && String(kbPath) !== kbFilter) continue
+    if (!fs.existsSync(kbPath)) continue
+    const kw = keywordSearchBlocks(query, loadKbBlocksForKeyword(kbPath), topK)
+    if (!kw.length) continue
+    allBlocks.push(...kw)
+    ragContext += `【知识库：${kbName}】（关键词检索 · BM25）\n${kw.map(b => String(b.content)).join('\n')}\n`
+  }
+  if (!allBlocks.length) {
+    return {
+      ok: false,
+      error: `关键词检索未命中「${query}」。可换用更精确的词、编号或型号重试，或改用 kb_search 做语义检索。`,
+    }
+  }
+  const preview = ragContext.length > 6000 ? ragContext.slice(0, 6000) + '\n...(内容过长已截断)' : ragContext
+  return {
+    ok: true,
+    value: {
+      query,
+      kbPaths: explicitPaths,
+      mode: 'keyword',
+      count: allBlocks.length,
+      context: preview,
+      blocks: allBlocks.slice(0, 10),
+      modelText: `关键词检索「${query}」（${allBlocks.length} 段匹配切片）\n${preview}`,
     },
   }
 }
@@ -3775,97 +3967,9 @@ async function mcpCall(input: any, ctx: ToolExecutionContext): Promise<ToolResul
 //   绝不把部分结果当成功（DSH 的 stopReasonError + partial output）。
 // ---------------------------------------------------------------------------
 
-/** 子代理嵌套深度上限（根 agent = 0）。超过即拒绝，防止自我复制式递归。 */
-const SUBAGENT_MAX_DEPTH = 3
 /** 单个子代理默认超时（10 分钟）与上限（1 小时） */
 const SUBAGENT_DEFAULT_TIMEOUT_MS = 10 * 60 * 1000
 const SUBAGENT_MAX_TIMEOUT_MS = 60 * 60 * 1000
-/** 运行期 job 记录：jobId → 子代理会话（供 job_output / job_kill 定位真实 agent） */
-const subagentJobs = new Map<string, { childId: string; label: string; owner: string; startedAt: number }>()
-/** 活跃子代理（含前台/后台），用于容量限制与 list_agents */
-const activeSubagents = new Map<string, { label: string; owner: string; startedAt: number; background: boolean }>()
-/**
- * 可续聊的子代理（通用子代理目录）。
- * 前台子代理结束后不再立刻销毁：父代理可 resume_subagent 继续追问，直到父会话释放或 LRU 淘汰。
- */
-const resumableSubagents = new Map<string, { child: any; label: string; owner: string; lastOutput: string; updatedAt: number }>()
-const MAX_RESUMABLE_SUBAGENTS = 20
-const RESUMABLE_TTL_MS = 2 * 60 * 60 * 1000
-
-/** 跨重启保留的子智能体目录（只用于展示历史；live 会话仍以内存为准） */
-interface PersistedSubagent {
-  id: string
-  parentId: string
-  label: string
-  lastOutput: string
-  startedAt: number
-  updatedAt: number
-  promptTokens?: number
-  completionTokens?: number
-}
-const historicalSubagents = new Map<string, PersistedSubagent>()
-let historicalLoaded = false
-
-function subagentCatalogFile(): string {
-  try { return path.join(app.getPath('userData'), 'subagent-catalog.json') } catch { return '' }
-}
-
-function loadHistoricalSubagents(): void {
-  if (historicalLoaded) return
-  historicalLoaded = true
-  const file = subagentCatalogFile()
-  if (!file || !fs.existsSync(file)) return
-  try {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
-    const list = Array.isArray(raw?.entries) ? raw.entries : []
-    for (const e of list) {
-      if (!e || typeof e !== 'object') continue
-      const id = String(e.id || '')
-      const parentId = String(e.parentId || '')
-      if (!id || !parentId) continue
-      historicalSubagents.set(id, {
-        id, parentId,
-        label: String(e.label || 'subagent'),
-        lastOutput: String(e.lastOutput || '').slice(-4000),
-        startedAt: Number(e.startedAt) || Date.now(),
-        updatedAt: Number(e.updatedAt) || Date.now(),
-        promptTokens: Number(e.promptTokens) || 0,
-        completionTokens: Number(e.completionTokens) || 0,
-      })
-    }
-  } catch { /* 损坏文件不阻塞 */ }
-}
-
-function persistHistoricalSubagents(): void {
-  const file = subagentCatalogFile()
-  if (!file) return
-  try {
-    const entries = [...historicalSubagents.values()].slice(-200)
-    fs.writeFileSync(file, JSON.stringify({ version: 1, entries }, null, 2), 'utf8')
-  } catch { /* 持久化失败不影响当前会话 */ }
-}
-
-function rememberHistoricalSubagent(parentId: string, childId: string, label: string, lastOutput: string, startedAt: number, promptTokens = 0, completionTokens = 0): void {
-  loadHistoricalSubagents()
-  historicalSubagents.set(childId, {
-    id: childId,
-    parentId,
-    label,
-    lastOutput: String(lastOutput || '').slice(-4000),
-    startedAt,
-    updatedAt: Date.now(),
-    promptTokens,
-    completionTokens,
-  })
-  persistHistoricalSubagents()
-}
-
-function forgetHistoricalSubagent(childId: string): void {
-  loadHistoricalSubagents()
-  if (historicalSubagents.delete(childId)) persistHistoricalSubagents()
-}
-const MAX_ACTIVE_SUBAGENTS = 8
-
 function clampSubagentTimeout(v: unknown): number {
   const n = Number(v)
   if (!Number.isFinite(n) || n <= 0) return SUBAGENT_DEFAULT_TIMEOUT_MS
@@ -3877,7 +3981,7 @@ function clampSubagentTimeout(v: unknown): number {
  *
  * 一层委派默认就够，因此继承来的白名单一律剔除 `run_subagent`（避免"子代理再开子代理"
  * 的意外分支）；需要多层委派时调用方在 `tools` 里显式写出 `run_subagent`，
- * 由深度预算（SUBAGENT_MAX_DEPTH）兜住上限。
+ * 由深度预算（subagentManager.maxDepth）兜住上限。
  */
 function resolveChildTools(input: any, ctx: ToolExecutionContext): string[] {
   if (Array.isArray(input?.tools)) return input.tools.map(String).filter(Boolean)
@@ -3887,7 +3991,7 @@ function resolveChildTools(input: any, ctx: ToolExecutionContext): string[] {
     // 父级 = 全部工具：按该作用域可见的工具清单物化（等价继承，且能去掉 run_subagent）
     return toolRegistry.list(ctx.scope).map((d) => String(d.name)).filter((t) => t !== 'run_subagent')
   }
-  return ['read_file', 'write_file', 'replace_in_file', 'multi_replace', 'list_dir', 'search_files', 'run_code', 'kb_search', 'web_search', 'web_fetch', 'ask_user', 'update_plan', 'update_todo']
+  return ['read_file', 'write_file', 'replace_in_file', 'multi_replace', 'list_dir', 'search_files', 'run_code', 'kb_search', 'kb_search_keyword', 'web_search', 'web_fetch', 'ask_user', 'update_plan', 'update_todo']
 }
 
 /** 子代理默认系统提示（无 systemPrompt / member 时用） */
@@ -3895,199 +3999,178 @@ const SUBAGENT_DEFAULT_SYSTEM_PROMPT =
   '你是一个子代理（subagent），负责独立完成父任务分配给你的子任务：自己做调研、自己动手改文件，' +
   '最后直接输出可被父代理采用的结果（结论 + 依据 + 涉及的文件路径）。不要反问父代理，信息不足时按最合理的假设推进并说明假设。'
 
-function pruneResumableSubagents(): void {
-  const now = Date.now()
-  for (const [id, entry] of resumableSubagents) {
-    if (now - entry.updatedAt > RESUMABLE_TTL_MS) {
-      resumableSubagents.delete(id)
-      void disposeAgent(id)
-    }
-  }
-  while (resumableSubagents.size > MAX_RESUMABLE_SUBAGENTS) {
-    const oldest = resumableSubagents.keys().next().value
-    if (typeof oldest !== 'string') break
-    resumableSubagents.delete(oldest)
-    void disposeAgent(oldest)
-  }
-}
-
-function rememberResumable(child: any, label: string, owner: string, lastOutput: string): void {
-  resumableSubagents.delete(child.id)
-  resumableSubagents.set(child.id, { child, label, owner, lastOutput, updatedAt: Date.now() })
-  rememberHistoricalSubagent(owner, child.id, label, lastOutput, Date.now())
-  pruneResumableSubagents()
-  notifySubagentChanged(owner)
-}
-
-function findResumable(ref: string, owner?: string): { id: string; entry: any } | null {
-  const key = String(ref || '').trim()
-  if (!key) return null
-  const direct = resumableSubagents.get(key)
-  if (direct && (!owner || direct.owner === owner)) return { id: key, entry: direct }
-  for (const [id, entry] of resumableSubagents) {
-    if (owner && entry.owner !== owner) continue
-    if (entry.label === key || entry.label.endsWith(`:${key}`)) return { id, entry }
-  }
-  return null
-}
-
-/** 读取父会话下的子智能体树（右侧栏「子智能体」标签；只读投影） */
+/** 读取父会话下的子智能体树（右侧栏「子智能体」标签；只读投影，不触发冷恢复） */
 export function getSubagentCatalog(parentIdInput: string): SubagentCatalogSnapshot {
-  const parentId = String(parentIdInput || '').trim()
-  loadHistoricalSubagents()
-  const raw = new Map<string, {
-    id: string; label: string; owner: string; startedAt: number; updatedAt: number; background?: boolean; lastOutput: string; historical?: boolean
-    promptTokens?: number; completionTokens?: number
-  }>()
-  for (const [id, e] of historicalSubagents) {
-    raw.set(id, {
-      id, label: e.label, owner: e.parentId, startedAt: e.startedAt, updatedAt: e.updatedAt,
-      lastOutput: e.lastOutput, historical: true, promptTokens: e.promptTokens, completionTokens: e.completionTokens,
-    })
-  }
-  for (const [id, v] of activeSubagents) {
-    raw.set(id, { id, label: v.label, owner: v.owner, startedAt: v.startedAt, updatedAt: Date.now(), background: v.background, lastOutput: '' })
-  }
-  for (const [id, v] of resumableSubagents) {
-    raw.set(id, { id, label: v.label, owner: v.owner, startedAt: v.updatedAt, updatedAt: v.updatedAt, lastOutput: v.lastOutput, historical: false })
-  }
-  const childrenOf = (owner: string) => [...raw.values()].filter((e) => e.owner === owner)
-  const seen = new Set<string>()
-  const build = (owner: string, depth: number): SubagentCatalogEntry[] => {
-    if (depth > SUBAGENT_MAX_DEPTH + 2) return []
-    return childrenOf(owner).map((e) => {
-      if (seen.has(e.id)) return null
-      seen.add(e.id)
-      const active = activeSubagents.get(e.id)
-      const agent = getAgent(e.id)
-      const live = getAgentState(e.id)
-      const state = agent?.status
-      const status: SubagentCatalogEntry['status'] = active
-        ? 'running'
-        : state === 'disposed' ? 'cancelled'
-          : (e.lastOutput.trim() ? 'completed' : 'idle')
-      return {
-        id: e.id,
-        parentId: e.owner,
-        label: e.label,
-        name: e.label.replace(/^subagent:/, ''),
-        mode: e.historical ? 'one-shot' as const : 'local' as const,
-        resumable: !e.historical,
-        ...(e.historical ? { historical: true } : {}),
-        status,
-        background: e.background,
-        startedAt: e.startedAt,
-        updatedAt: e.updatedAt,
-        durationMs: Math.max(0, (active ? Date.now() : e.updatedAt) - e.startedAt),
-        turn: Number(live?.turn) || 0,
-        promptTokens: Number(live?.tokenUsage?.promptTokens) || Number(e.promptTokens) || 0,
-        completionTokens: Number(live?.tokenUsage?.completionTokens) || Number(e.completionTokens) || 0,
-        lastOutput: String(e.lastOutput || live?.lastAssistantContent || '').slice(-4000),
-        children: build(e.id, depth + 1),
-      }
-    }).filter(Boolean) as SubagentCatalogEntry[]
-  }
-  const entries = parentId ? build(parentId, 0) : []
-  const count = (list: SubagentCatalogEntry[]): number => list.reduce((n, x) => n + 1 + count(x.children), 0)
-  const running = (list: SubagentCatalogEntry[]): number => list.reduce((n, x) => n + (x.status === 'running' ? 1 : 0) + running(x.children), 0)
-  return { parentId, entries, total: count(entries), running: running(entries) }
+  return subagentManager.catalog(String(parentIdInput || '').trim())
 }
 
-/** 父会话释放时回收它创建的全部可续聊子代理（防止会话对象泄漏） */
+/** 父会话释放时回收它创建的全部子代理（持久目录同时清理） */
 export async function disposeSubagentsForOwner(owner: string): Promise<number> {
-  let n = 0
-  for (const [id, entry] of [...resumableSubagents]) {
-    if (entry.owner !== owner) continue
-    resumableSubagents.delete(id)
-    activeSubagents.delete(id)
-    forgetHistoricalSubagent(id)
-    try { await disposeAgent(id) } catch { /* 忽略 */ }
-    n += 1
-  }
-  return n
+  return subagentManager.disposeForOwner(String(owner || ''))
 }
 
-/** 右侧栏续聊：复用 resume_subagent 的同一套校验与执行 */
+/** 右侧栏续聊：复用 resume_subagent 的同一套校验、容量与冷恢复 */
 export async function resumeSubagentForParent(parentId: string, childId: string, message: string): Promise<ToolResult> {
-  return resumeSubagent({ agent_id: childId, message }, { agentId: parentId })
+  const runtime: any = getAgent(parentId)
+  const options = runtime?.options || {}
+  return resumeSubagent({ agent_id: childId, message }, {
+    agentId: parentId,
+    chatId: options.chatId,
+    provider: options.provider,
+    config: options.config,
+    llmConfig: options.llmConfig,
+    mcpServerConfigs: options.mcpServerConfigs,
+    approvalPolicy: 'never',
+  } as ToolExecutionContext)
 }
 
 /** 右侧栏关闭子智能体 */
 export async function closeSubagentForParent(parentId: string, childId: string): Promise<ToolResult> {
-  return closeSubagent({ agent_id: childId }, { agentId: parentId })
+  return closeSubagent({ agent_id: childId }, { agentId: parentId } as ToolExecutionContext)
 }
 
 async function resumeSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
-  const parentId = ctx.agentId || ctx.sessionId
-  if (!parentId) return { ok: false, error: 'resume_subagent 只能在 agent 会话内使用' }
+  const callerId = ctx.agentId || ctx.sessionId
+  if (!callerId) return { ok: false, error: 'resume_subagent 只能在 agent 会话内使用' }
   const ref = String(input?.agent_id ?? input?.agentId ?? input?.name ?? '').trim()
-  if (!ref) return { ok: false, error: 'agent_id 参数必填（run_subagent 返回的 agentId 或 label）' }
+  if (!ref) return { ok: false, error: 'agent_id 参数必填（run_subagent 返回的 agentId / name / label）' }
   const message = String(input?.message ?? '').trim()
   if (!message) return { ok: false, error: 'message 参数必填：给该子代理的后续指令或追问' }
-  const found = findResumable(ref, parentId)
-  if (!found) return { ok: false, error: `没有可续聊的子代理：${ref}（只有本会话创建过、且未被淘汰的子代理才能续聊）` }
-  const { child } = found.entry
-  activeSubagents.set(child.id, { label: found.entry.label, owner: parentId, startedAt: Date.now(), background: false })
+  const record = subagentManager.findResumable(ref, callerId, true)
+  if (!record) return { ok: false, error: `没有可续聊的子代理：${ref}（仅本树创建、仍保留会话日志的本地子代理可续聊）` }
+  // 仍在运行：不新开一轮，也不占第二个名额；把消息作为 Steer 投到该子代理下一个 step 边界。
+  if (record.status === 'running') {
+    const live = getAgent(record.id)
+    if (!live) return { ok: false, error: `子代理 ${record.name || record.id} 状态为运行中但会话已不在内存，请稍后重试` }
+    try {
+      live.steer(message)
+      return {
+        ok: true,
+        value: {
+          agentId: record.id,
+          label: record.label,
+          name: record.name,
+          path: record.path,
+          kind: 'steered',
+          accepted: true,
+          message: '子代理正在运行：消息已排队到它的下一个 step 边界（不会打断当前执行），结果仍通过 job_output 或稍后 resume_subagent 获取。',
+        },
+      }
+    } catch (e: any) {
+      return { ok: false, error: `向运行中的子代理发送消息失败：${e?.message || e}` }
+    }
+  }
+  const cap = subagentManager.capacityOf(record.rootId)
+  if (cap.running >= cap.limit) {
+    return { ok: false, code: 'ACTIVATION_LIMIT_REACHED', error: `该子代理树同时激活数已达上限（${cap.limit}）：请等其它子代理结束再续聊` }
+  }
+  // 冷恢复需要父运行时的模型凭据配置：工具调用自带 ctx；右侧栏调用从父 Agent 运行时补。
+  let runtimeCtx: any = ctx
+  if (!runtimeCtx.config || !runtimeCtx.llmConfig) {
+    const parent: any = getAgent(callerId)
+    if (parent?.options) {
+      runtimeCtx = {
+        ...runtimeCtx,
+        provider: runtimeCtx.provider || parent.options.provider,
+        config: runtimeCtx.config || parent.options.config,
+        llmConfig: runtimeCtx.llmConfig || parent.options.llmConfig,
+        mcpServerConfigs: runtimeCtx.mcpServerConfigs || parent.options.mcpServerConfigs,
+        chatId: runtimeCtx.chatId || parent.options.chatId,
+      }
+    }
+  }
+  let agent: any = getAgent(record.id)
+  const coldResumed = !agent
+  if (!agent) {
+    const spec = record.resume
+    if (!spec) return { ok: false, error: `子代理 ${record.id} 没有可冷恢复的配置快照` }
+    if (!runtimeCtx.config || !runtimeCtx.llmConfig) {
+      return { ok: false, error: '父会话运行时尚未恢复，暂时没有可用的模型连接配置：请先在父聊天发送一条消息恢复父会话，再继续该子代理。' }
+    }
+    try {
+      agent = createAgent({
+        sessionId: record.id,
+        resume: true,
+        parentId: record.parentId,
+        systemPrompt: spec.systemPrompt,
+        provider: spec.provider,
+        config: { ...(runtimeCtx.config || {}), ...(spec.model ? { model: spec.model } : {}) },
+        llmConfig: { ...(runtimeCtx.llmConfig || {}), ...(spec.model ? { model: spec.model } : {}) },
+        tools: spec.tools,
+        toolsPresentation: spec.toolsPresentation,
+        scope: spec.scope,
+        cwd: spec.cwd,
+        label: spec.label,
+        maxSteps: spec.maxSteps,
+        sandboxMode: spec.sandboxMode,
+        kbPaths: spec.kbPaths,
+        kbTopK: spec.kbTopK,
+        mcpServerIds: spec.mcpServerIds,
+        mcpServerConfigs: runtimeCtx.mcpServerConfigs || [],
+        mcpEquipmentIds: spec.mcpEquipmentIds,
+        disabledSkills: spec.disabledSkills,
+        timeZone: spec.timeZone,
+        timeContext: spec.timeContext,
+        swarmDepth: spec.swarmDepth,
+        swarmChain: spec.swarmChain,
+        subagentRootId: spec.rootId,
+        approvalPolicy: 'never',
+      })
+    } catch (e: any) {
+      return { ok: false, error: `子代理冷恢复失败：${e?.message || e}` }
+    }
+    if (String(agent.id) !== record.id) {
+      await disposeAgent(agent.id).catch(() => { /* 忽略 */ })
+      return { ok: false, error: '子代理冷恢复失败：原会话日志与当前配置签名不兼容（保留原日志，不新建替代会话）' }
+    }
+  }
+  subagentManager.register({
+    id: record.id, label: record.label, name: record.name, path: record.path,
+    owner: record.parentId, rootId: record.rootId, depth: record.depth,
+    startedAt: Date.now(), background: false, resume: record.resume,
+  })
   try {
-    const r = await awaitAgentTurn(child.id, message, {
+    const r = await awaitAgentTurn(record.id, message, {
       timeoutMs: clampSubagentTimeout(input?.timeout_ms ?? input?.timeoutMs),
       signal: ctx.signal,
       source: 'subagent',
     })
-    found.entry.lastOutput = r.output || found.entry.lastOutput
-    found.entry.updatedAt = Date.now()
-    resumableSubagents.delete(found.id)
-    resumableSubagents.set(found.id, found.entry)
-    rememberHistoricalSubagent(parentId, found.id, found.entry.label, found.entry.lastOutput, found.entry.updatedAt)
-    if (!r.ok) {
-      return { ok: false, error: `${r.error || '子代理未正常完成'}${r.output ? `\n\n部分输出：\n${r.output}` : ''}` }
-    }
-    return { ok: true, value: { agentId: found.id, label: found.entry.label, output: r.output, resumable: true } }
+    const st: any = getAgentState(record.id)
+    subagentManager.settle(record.id, r.output || '', r.ok, {
+      promptTokens: Number(st?.tokenUsage?.promptTokens) || undefined,
+      completionTokens: Number(st?.tokenUsage?.completionTokens) || undefined,
+    })
+    if (!r.ok) return { ok: false, error: `${r.error || '子代理未正常完成'}${r.output ? `\n\n部分输出：\n${r.output}` : ''}` }
+    return { ok: true, value: { agentId: record.id, label: record.label, name: record.name, path: record.path, output: r.output, resumable: true, coldResumed } }
   } catch (e: any) {
+    subagentManager.settle(record.id, '', false)
     return { ok: false, error: `子代理续聊失败：${e?.message || String(e)}` }
   } finally {
-    activeSubagents.delete(child.id)
-    notifySubagentChanged(parentId)
+    subagentManager.notify(record.parentId)
   }
 }
 
 async function closeSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
-  const parentId = ctx.agentId || ctx.sessionId
+  const callerId = ctx.agentId || ctx.sessionId
   const ref = String(input?.agent_id ?? input?.agentId ?? input?.name ?? '').trim()
-  const found = findResumable(ref, parentId)
-  if (!found) return { ok: false, error: `没有可关闭的子代理：${ref}` }
-  const owner = found.entry.owner
-  resumableSubagents.delete(found.id)
-  activeSubagents.delete(found.id)
-  forgetHistoricalSubagent(found.id)
-  await disposeAgent(found.id)
-  notifySubagentChanged(owner)
-  return { ok: true, value: { closed: found.id } }
+  if (!callerId || !ref) return { ok: false, error: 'agent_id 参数必填' }
+  const record = subagentManager.findResumable(ref, callerId)
+  if (!record) return { ok: false, error: `没有可关闭的子代理：${ref}` }
+  subagentManager.close(record.id)
+  await disposeAgent(record.id).catch(() => { /* 已不在内存也可关闭 */ })
+  return { ok: true, value: { closed: record.id, name: record.name, path: record.path } }
 }
 
-async function listActiveAgents(): Promise<ToolResult> {
-  const agents = Array.from(activeSubagents.entries()).map(([id, v]) => ({
-    id,
-    label: v.label,
-    owner: v.owner,
-    background: v.background,
-    startedAt: v.startedAt,
-    runningMs: Date.now() - v.startedAt,
-    status: 'running',
-  }))
-  for (const [id, v] of resumableSubagents) {
-    if (activeSubagents.has(id)) continue
-    agents.push({
-      id,
-      label: v.label,
-      owner: v.owner,
-      background: false,
-      startedAt: v.updatedAt,
-      runningMs: 0,
-      status: 'idle',
-    } as any)
+async function listActiveAgents(ctx?: ToolExecutionContext): Promise<ToolResult> {
+  const rootId = String((ctx as any)?.subagentRootId || (ctx as any)?.agentId || (ctx as any)?.sessionId || '')
+  return {
+    ok: true,
+    value: {
+      agents: subagentManager.listAgents().filter((a: any) => !rootId || a.rootId === rootId),
+      maxActive: subagentManager.maxActive,
+      ...(rootId ? { capacity: subagentManager.capacityOf(rootId) } : {}),
+    },
   }
-  return { ok: true, value: { agents, maxActive: MAX_ACTIVE_SUBAGENTS } }
 }
 
 async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolResult> {
@@ -4115,24 +4198,34 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
     }
   }
 
-  // ---- 递归预算（DSH maxDepth 语义）----
+  // ---- 递归预算：按树共享；父代理不占名额 ----
   const depth = Number((ctx as any).swarmDepth) || 0
-  if (depth >= SUBAGENT_MAX_DEPTH) {
+  if (depth >= subagentManager.maxDepth) {
     return {
       ok: false,
-      error: `子代理嵌套深度已达上限（${SUBAGENT_MAX_DEPTH} 层，当前第 ${depth + 1} 层）：请把剩下的工作在本层完成，不要再派生下一级`,
+      code: 'DEPTH_EXCEEDED',
+      error: `子代理嵌套深度已达上限（${subagentManager.maxDepth} 层，当前第 ${depth + 1} 层）：请把剩下的工作在本层完成，不要再派生下一级`,
     }
   }
-
-  const childTools = resolveChildTools(input, ctx)
-  if (activeSubagents.size >= MAX_ACTIVE_SUBAGENTS) {
+  const rootId = String((ctx as any).subagentRootId || parentId)
+  const cap = subagentManager.capacityOf(rootId)
+  if (cap.running >= cap.limit) {
     return {
       ok: false,
       code: 'ACTIVATION_LIMIT_REACHED',
-      error: `同时运行的子代理已达上限（${MAX_ACTIVE_SUBAGENTS}）：请等已有子代理结束，或先汇总它们的 job_output，不要继续派生。`,
+      error: `当前子代理树同时激活的子代理已达上限（${cap.limit}）：请等已有子代理结束，或先汇总它们的 job_output，不要继续派生。`,
     }
   }
 
+  // 稳定名称：同级唯一、跨根路径唯一；不合法/重名直接拒绝，不静默替换。
+  const requestedName = typeof input?.name === 'string' ? input.name.trim() : undefined
+  const named = subagentManager.allocateName(parentId, requestedName)
+  if (!named.ok) {
+    const code = requestedName && requestedName !== 'lead' && !/^[a-z][a-z0-9-]{0,31}$/.test(requestedName) ? 'INVALID_AGENT_NAME' : 'DUPLICATE_AGENT_NAME'
+    return { ok: false, code, error: (named as any).error || '子代理名称不可用' }
+  }
+
+  const childTools = resolveChildTools(input, ctx)
   const labelBase = String(input?.description ?? '').trim() || prompt.replace(/\s+/g, ' ').slice(0, 24)
   const label = memberName ? `subagent:${memberName}` : `subagent:${labelBase}`
 
@@ -4150,40 +4243,47 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
     }
     return out
   }
-  const child = createAgent({
+  const childOptions: any = {
     systemPrompt: String(input?.systemPrompt || member?.systemPrompt || SUBAGENT_DEFAULT_SYSTEM_PROMPT),
     provider: input?.provider || member?.provider || (ctx as any).provider || 'ollama',
-    // 以父级模型配置为底，再叠加群成员 / 调用方显式覆盖：避免成员只配了一部分字段时丢掉 model
+    // 以父级模型配置为底，再叠加群成员 / 调用方显式覆盖；凭据只留在主进程内存，不写入子代理目录。
     config: mergeFilled(parentConfig, parentModel ? { model: parentModel } : {}, member?.config, input?.config, input?.model ? { model: String(input.model) } : {}),
     llmConfig: mergeFilled(parentLlmConfig, member?.llmConfig, input?.llmConfig),
     tools: Array.isArray(input?.tools) ? childTools : (member?.tools ?? childTools),
     cwd: member?.cwd || ctx.cwd,
     label,
     maxSteps: Math.min(50, Math.max(1, Number(input?.maxSteps ?? member?.maxSteps) || 10)),
+    // 权限在启动时固定：继承父级当前快照（原始 primitive），子代理不能从内部请求提权。
     sandboxMode: (ctx as any).sandboxMode ?? member?.sandboxMode,
+    approvalPolicy: 'never',
     mcpServerIds: (ctx as any).mcpServerIds ?? member?.mcpServerIds,
     mcpServerConfigs: (ctx as any).mcpServerConfigs ?? member?.mcpServerConfigs,
     mcpEquipmentIds: (ctx as any).mcpEquipmentIds ?? member?.mcpEquipmentIds,
     kbPaths: (ctx as any).kbPaths ?? member?.kbPaths,
     kbTopK: (ctx as any).kbTopK,
     parentId,
-    // 递归预算：子代理再派生子代理时据此拒绝
+    // 递归预算与根归属：容量、权限、完成通知都按 rootId 收敛
     swarmDepth: depth + 1,
     swarmChain: [...((ctx as any).swarmChain || []), memberName].filter(Boolean),
+    subagentRootId: rootId,
+  }
+  const child = createAgent(childOptions)
+  const background = input?.run_in_background === true
+  subagentManager.register({
+    id: child.id, label, name: named.name, path: named.path,
+    owner: parentId, rootId, depth: depth + 1,
+    startedAt: Date.now(), background,
+    resume: buildResumeSpec(childOptions, rootId),
   })
 
-  activeSubagents.set(child.id, { label, owner: parentId, startedAt: Date.now(), background: input?.run_in_background === true })
-  notifySubagentChanged(parentId)
-
   const timeoutMs = clampSubagentTimeout(input?.timeout_ms ?? input?.timeoutMs)
-  const background = input?.run_in_background === true
   // 后台模式必须能收结果：调用方白名单里没有 job_output 时，jobId 交出去也收不回来——
   // 直接拒绝并给出两条可走的路，而不是让模型拿到一个永远收不到结果的句柄。
   if (background) {
     const callerTools = (ctx as any).tools
     if (Array.isArray(callerTools) && !callerTools.includes('job_output')) {
-      activeSubagents.delete(child.id)
-      void disposeAgent(child.id)
+      subagentManager.settle(child.id, '', false)
+      await disposeAgent(child.id).catch(() => { /* 忽略 */ })
       return {
         ok: false,
         error: 'run_in_background 需要 job_output 工具来收集结果，但当前会话的工具白名单里没有它：' +
@@ -4192,25 +4292,29 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
     }
   }
 
-  // ---- 后台模式：登记 job 后立即返回，父 Agent 继续干活 ----
+  // ---- 后台模式：登记 job 后立即返回，父 Agent 继续干活；子会话保留，可稍后继续 ----
   if (background) {
     const job = jobRegistry.start('subagent', parentId, label, { progress: null, detail: '后台子代理运行中', chatId: (ctx as any).chatId ? String((ctx as any).chatId) : undefined })
-    subagentJobs.set(job.id, { childId: child.id, label, owner: parentId, startedAt: Date.now() })
+    subagentManager.setJob(job.id, { childId: child.id, label, owner: parentId, startedAt: Date.now() })
     void (async () => {
       try {
         const r = await awaitAgentTurn(child.id, prompt, { timeoutMs, source: 'subagent' })
+        const st: any = getAgentState(child.id)
+        subagentManager.settle(child.id, r.output || '', r.ok && !!String(r.output || '').trim(), {
+          promptTokens: Number(st?.tokenUsage?.promptTokens) || undefined,
+          completionTokens: Number(st?.tokenUsage?.completionTokens) || undefined,
+        })
         if (r.ok) {
-          jobRegistry.complete(job.id, { agentId: child.id, output: r.output })
+          jobRegistry.complete(job.id, { agentId: child.id, name: named.name, path: named.path, output: r.output })
         } else {
           jobRegistry.fail(job.id, [r.error, r.output ? `已产出的部分输出：\n${r.output}` : ''].filter(Boolean).join('\n'))
         }
       } catch (e: any) {
+        subagentManager.settle(child.id, '', false)
         jobRegistry.fail(job.id, `子代理执行失败: ${e?.message || String(e)}`)
       } finally {
-        subagentJobs.delete(job.id)
-        activeSubagents.delete(child.id)
-        await disposeAgent(child.id)
-        notifySubagentChanged(parentId)
+        subagentManager.deleteJob(job.id)
+        subagentManager.notify(parentId)
       }
     })()
     return {
@@ -4219,7 +4323,9 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
         kind: 'background',
         jobId: job.id,
         agentId: child.id,
-        message: `后台子代理已启动（jobId=${job.id}）。继续你的工作，需要结果时用 job_output(job_id="${job.id}") 收集（可传 wait:true 阻塞等待）；不再需要时用 job_kill 停止。`,
+        name: named.name,
+        path: named.path,
+        message: `后台子代理已启动（jobId=${job.id}，name=${named.name}）。继续你的工作，需要结果时用 job_output(job_id="${job.id}") 收集（可传 wait:true 阻塞等待）；不再需要时用 job_kill 停止。`,
       },
     }
   }
@@ -4228,7 +4334,12 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
   try {
     const r = await awaitAgentTurn(child.id, prompt, { timeoutMs, signal: ctx.signal, source: 'subagent' })
     const partial = r.output.trim()
+    const st: any = getAgentState(child.id)
     if (!r.ok) {
+      subagentManager.settle(child.id, partial, false, {
+        promptTokens: Number(st?.tokenUsage?.promptTokens) || undefined,
+        completionTokens: Number(st?.tokenUsage?.completionTokens) || undefined,
+      })
       const head = r.error || '子代理未正常完成'
       return {
         ok: false,
@@ -4236,28 +4347,31 @@ async function runSubagent(input: any, ctx: ToolExecutionContext): Promise<ToolR
       }
     }
     if (!partial) {
+      subagentManager.settle(child.id, '', false)
       return { ok: false, error: '子代理没有产出任何文本结果（可能只调用了工具就结束了）：请把任务描述写得更具体，或在 prompt 中要求它直接给出结论' }
     }
-    rememberResumable(child, label, parentId, partial)
+    subagentManager.settle(child.id, partial, true, {
+      promptTokens: Number(st?.tokenUsage?.promptTokens) || undefined,
+      completionTokens: Number(st?.tokenUsage?.completionTokens) || undefined,
+    })
     return {
       ok: true,
       value: {
         kind: 'foreground',
         agentId: child.id,
+        name: named.name,
+        path: named.path,
         output: partial,
         resumable: true,
         ...(memberName ? { member: memberName } : {}),
       },
     }
   } catch (e: any) {
-    rememberResumable(child, label, parentId, '')
+    subagentManager.settle(child.id, '', false)
     return { ok: false, error: `子代理执行失败: ${e?.message || String(e)}` }
-  } finally {
-    activeSubagents.delete(child.id)
   }
 }
 
-// ---------------------------------------------------------------------------
 // 后台任务工具（job_output / job_kill）
 //
 // 对应 DSH 的 @deepseek-ai/dsh-tool-jobs：后台子代理（run_in_background）启动后，
@@ -4367,11 +4481,15 @@ async function jobKill(input: any, _ctx: ToolExecutionContext): Promise<ToolResu
   if (job.status !== 'running') return { ok: true, value: { jobId, status: job.status, killed: false, message: `任务已结束（${job.status}），无需停止` } }
 
   jobRegistry.cancel(jobId, '已被 job_kill 停止')
-  const entry = subagentJobs.get(jobId)
+  const entry = subagentManager.job(jobId)
   if (entry) {
-    subagentJobs.delete(jobId)
+    subagentManager.deleteJob(jobId)
     const child = getAgent(entry.childId)
-    if (child) child.cancel('job-killed')
+    if (child) {
+      child.cancel('job-killed')
+      // 取消也是本次激活的终态：保留持久会话/配置快照，后续仍可 resume_subagent 续聊。
+      subagentManager.settle(entry.childId, '', false)
+    }
   }
   return { ok: true, value: { jobId, status: 'cancelled', killed: true, message: '已请求停止；它派生的下级子代理会继续运行到结束。' } }
 }
@@ -4674,12 +4792,52 @@ async function resolveChatIdForSession(sessionId?: string): Promise<string> {
   }
 }
 
+/** 当前工具调用所属的聊天：优先用 agent-loop 注入的 chatId，旧调用再按 sessionId 反查。 */
+async function resolveChatIdForContext(ctx: ToolExecutionContext): Promise<string> {
+  const hinted = String((ctx as any).chatId || '').trim()
+  if (hinted) return hinted
+  return resolveChatIdForSession(ctx.sessionId || ctx.agentId)
+}
+
+/** 新建目标默认继承创建者聊天的执行配置（工作区 / 预设 / 模式 / 模型来源）。 */
+function defaultScheduleTemplate(chat: any): any {
+  if (!chat || typeof chat !== 'object') return undefined
+  const mode = String(chat.mode || '')
+  const agentMode = mode === 'normal' ? 'normal'
+    : (mode === 'agent' || mode === 'agent2' || mode === 'skill') ? mode : undefined
+  const cfg = chat.config && typeof chat.config === 'object' ? chat.config : {}
+  const keep = ['llmType', 'customSourceIndex', 'model', 'temperature', 'reasoningEffort', 'presetId', 'kbPath', 'kbTopK', 'retrievalStrategy', 'permissionPreset', 'sandboxMode', 'approvalPolicy']
+  const config: Record<string, any> = {}
+  for (const k of keep) if (cfg[k] !== undefined && cfg[k] !== null) config[k] = cfg[k]
+  const tpl: any = {
+    ...(String(chat.workspace || '').trim() ? { workspace: String(chat.workspace) } : {}),
+    ...(chat.noWorkspace === true ? { noWorkspace: true } : {}),
+    ...(Object.keys(config).length ? { config } : {}),
+    ...(agentMode ? { agentMode } : {}),
+    ...(String(cfg.presetId || '').trim() ? { agentPresetId: String(cfg.presetId), agentPresetName: String(cfg.agentPresetName || '') } : {}),
+  }
+  return Object.keys(tpl).length ? tpl : undefined
+}
+
 /** 定时任务工具共用：把模型的 target 解析成服务层的 target */
 async function resolveScheduleTarget(raw: any, ctx: ToolExecutionContext): Promise<{ ok: true; target: any } | { ok: false; error: string }> {
   const kind = String(raw?.kind || 'this_chat')
-  const chatTemplate = raw?.chatTemplate && typeof raw.chatTemplate === 'object' ? raw.chatTemplate : undefined
+  let creatorChat: any = null
+  const creatorChatId = await resolveChatIdForContext(ctx)
+  try { creatorChat = creatorChatId ? await chatStore.loadChat(creatorChatId) : null } catch { creatorChat = null }
+  let chatTemplate = raw?.chatTemplate && typeof raw.chatTemplate === 'object' ? raw.chatTemplate : undefined
+  if (kind === 'new_chat_once' || kind === 'new_chat') {
+    const defaults = defaultScheduleTemplate(creatorChat)
+    if (defaults) {
+      chatTemplate = {
+        ...defaults,
+        ...(chatTemplate || {}),
+        config: { ...(defaults.config || {}), ...((chatTemplate as any)?.config || {}) },
+      }
+    }
+  }
   if (kind === 'this_chat' || kind === 'chat') {
-    const chatId = await resolveChatIdForSession(ctx.sessionId)
+    const chatId = creatorChatId
     if (!chatId) return { ok: false, error: '找不到当前会话对应的聊天：请改用 target.kind = new_chat_once / new_chat' }
     return { ok: true, target: { kind: 'chat', chatId, ...(chatTemplate ? { chatTemplate } : {}) } }
   }
@@ -4708,7 +4866,7 @@ async function scheduleCreateTool(input: any, ctx: ToolExecutionContext): Promis
     prompt: input?.prompt,
     timing: input?.timing,
     target: resolved.target,
-    createdByChatId: await resolveChatIdForSession(ctx.sessionId) || undefined,
+    createdByChatId: await resolveChatIdForContext(ctx) || undefined,
   })
   if (!res.ok) return { ok: false, code: res.code, error: res.message }
   return { ok: true, value: decorateTask(res.task) }
@@ -4788,9 +4946,9 @@ export function registerCoreTools(): void {
   toolRegistry.register(
     defineTool(
       'schedule_create',
-      '创建定时任务：到点把一段指令投递到目标对话（执行由对话里的 Agent 完成）。'
+      '创建定时任务：到点把指令送进目标对话收件箱并自动开一轮继续执行（由该对话里的 Agent 完成）。'
         + '**仅在用户明确要求安排未来/重复的事情时调用**；用户此前对当前运行任务的明确授权仍然有效。'
-        + 'title ≤120 字；prompt 是每个发生时刻投递的指令；timing 见下；target 默认投递到本对话。',
+        + 'title ≤120 字；prompt 是每个发生时刻投递的指令；timing 见下；target 默认投递到本对话；新建对话默认继承当前执行配置。',
       scheduleCreateTool,
       {
         inputSchema: {
@@ -4832,7 +4990,7 @@ export function registerCoreTools(): void {
                     config: { type: 'object' },
                     agentPresetId: { type: 'string' },
                     agentPresetName: { type: 'string' },
-                    agentMode: { type: 'string', enum: ['agent', 'normal'] },
+                    agentMode: { type: 'string', enum: ['agent', 'agent2', 'skill', 'normal'] },
                     sandboxMode: { type: 'string', enum: ['safe', 'workspace', 'trusted'] },
                   },
                 },
@@ -4946,7 +5104,7 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('write_file', '写入文件（UTF-8，自动创建父目录）。覆盖已存在文件前必须先用 read_file 读过（先读后写）；只改局部优先用 replace_in_file。单次建议 ≤6000 字符、硬上限 1 MiB，更大的文件分段写（先写骨架再用 replace_in_file 追加）；写盘后按字节复核，失败会回滚。', writeFile, {
+    defineTool('write_file', '写入文件（UTF-8，自动创建父目录）。覆盖已存在文件前必须先用 read_file 读过（先读后写）；只改局部优先用 replace_in_file。单次建议 ≤6000 字符、硬上限 1 MiB，更大的文件分段写（先写骨架再用 replace_in_file 追加）；写盘后按字节复核，失败会回滚。受当前会话权限策略约束：只读拒绝写入、工作区写入只允许工作区内，拒绝时返回 SANDBOX_DENIED。', withFileEnforcementReport(writeFile), {
       inputSchema: {
         type: 'object',
         properties: {
@@ -4958,7 +5116,7 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('replace_in_file', '把文件里一段唯一原文替换为新内容（其余部分不变）。old_string 必须从 read_file 读到的原文里原样复制（含缩进）；默认要求全文唯一，命中多处会报行号，可传 occurrence 指定第几处或 replace_all 全部替换。new_string 传空串表示删除；与 old_string 相同会被拒绝。落盘前比对版本，读取后被改过就放弃。', replaceInFile, {
+    defineTool('replace_in_file', '把文件里一段唯一原文替换为新内容（其余部分不变）。old_string 必须从 read_file 读到的原文里原样复制（含缩进）；默认要求全文唯一，命中多处会报行号，可传 occurrence 指定第几处或 replace_all 全部替换。new_string 传空串表示删除；与 old_string 相同会被拒绝。落盘前比对版本，读取后被改过就放弃。受当前会话权限策略约束（只读/工作区写入）。', withFileEnforcementReport(replaceInFile), {
       inputSchema: {
         type: 'object',
         properties: {
@@ -4973,7 +5131,7 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('multi_replace', '批量替换（可跨文件）：所有条目全部命中才落盘，任一条未命中 / 不唯一则整批不生效（两阶段提交，失败会回滚）。每条 old_string 同样要原样复制；默认唯一，可传 occurrence 或 replace_all。同一文件的替换区间不能重叠；单处替换用 replace_in_file。', multiReplace, {
+    defineTool('multi_replace', '批量替换（可跨文件）：所有条目全部命中才落盘，任一条未命中 / 不唯一则整批不生效（两阶段提交，失败会回滚）。每条 old_string 同样要原样复制；默认唯一，可传 occurrence 或 replace_all。同一文件的替换区间不能重叠；单处替换用 replace_in_file。整批目标都必须在当前会话权限允许写的范围内。', withFileEnforcementReport(multiReplace), {
       inputSchema: {
         type: 'object',
         properties: {
@@ -4999,7 +5157,7 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('apply_patch', '跨文件批量补丁：所有操作先整包预检（任一失败则一个字节都不写），通过后按顺序提交；提交中途失败不回滚已完成操作，会返回已完成列表与已完成部分的 diff。支持 create / update / delete / move。update / delete / move 仍需先 read_file（读后写门禁）。', applyPatch, {
+    defineTool('apply_patch', '跨文件批量补丁：所有操作先整包预检（任一失败则一个字节都不写），通过后按顺序提交；提交中途失败不回滚已完成操作，会返回已完成列表与已完成部分的 diff。支持 create / update / delete / move；全部目标必须符合当前会话权限策略。update / delete / move 仍需先 read_file（读后写门禁）。', withFileEnforcementReport(applyPatch), {
       inputSchema: {
         type: 'object',
         properties: {
@@ -5129,6 +5287,7 @@ export function registerCoreTools(): void {
       inputSchema: {
         type: 'object',
         properties: {
+          name: { type: 'string', description: '可选。子代理稳定名称：1~32 位小写字母/数字/连字符，字母开头且不能是 lead；缺省自动分配 agent-N，同级不可重名' },
           description: { type: 'string', description: '3-5 个词的短标签，用于界面展示（如「调研 DSH 工具系统」）' },
           prompt: { type: 'string', description: '子任务的完整描述：它看不到你的对话上下文，必须自带全部必要信息（目标、约束、交付形态、涉及路径）' },
           member: { type: 'string', description: '可选。群成员名（AgentSwarm 群聊场景下以该成员的角色/模型/工具/知识库执行；无群成员名册时会报错）' },
@@ -5138,7 +5297,7 @@ export function registerCoreTools(): void {
           config: { type: 'object', description: '可选。provider 配置' },
           llmConfig: { type: 'object', description: '可选。通用 LLM 配置' },
           maxSteps: { type: 'number', description: '可选。子代理单轮最大 step 数（默认 10，上限 50）' },
-          tools: { type: 'array', items: { type: 'string' }, description: '可选。子代理工具白名单；缺省继承调用方白名单（不含 run_subagent）' },
+          tools: { type: 'array', items: { type: 'string' }, description: '可选。子代理工具白名单；缺省继承调用方白名单（不含 run_subagent）。工具/沙箱/审批策略在启动时固定，子代理不能自行提权' },
           run_in_background: { type: 'boolean', description: '可选。true = 后台运行并立即返回 jobId（默认 false：等待子代理完成后返回结果）' },
           timeout_ms: { type: 'number', description: '可选。子代理超时毫秒数（默认 600000，即 10 分钟；上限 1 小时）。超时会中止并返回已产出的部分输出' },
         },
@@ -5147,11 +5306,11 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('resume_subagent', '继续一个已结束但仍可续聊的子代理：把新的指令/追问发给它，保留它之前的上下文与工作成果。适用于实现后复核、补充调研、让同一个子代理接着改。传入 run_subagent 返回的 agentId 或 label；不要重新派生一个全新的子代理。', resumeSubagent, {
+    defineTool('resume_subagent', '继续一个可续聊的子代理：空闲/已结束（含重启后保留会话日志）的子代理会恢复原上下文执行新指令；仍在运行的子代理则把消息作为 Steer 投到下一个 step 边界、不打断当前执行。支持传入 agentId / name / path，也可用同树内的 label；不要为续聊重新派生新子代理。', resumeSubagent, {
       inputSchema: {
         type: 'object',
         properties: {
-          agent_id: { type: 'string', description: 'run_subagent 返回的 agentId（也可传 label）' },
+          agent_id: { type: 'string', description: 'run_subagent 返回的 agentId / name / path（也兼容 label）' },
           message: { type: 'string', description: '给子代理的后续指令或追问（它记得之前做过什么）' },
           timeout_ms: { type: 'number', description: '可选。超时毫秒数（默认 10 分钟，上限 1 小时）' },
         },
@@ -5205,11 +5364,26 @@ export function registerCoreTools(): void {
     }),
   )
   toolRegistry.register(
-    defineTool('kb_search', '从本地知识库文件（.kb）检索与查询相关的知识切片，返回切片内容。关联了多个知识库时会在全部库中检索（可用 kb 参数按文件名过滤）。', kbSearch, {
+    defineTool('kb_search', '语义检索本地知识库（.kb）：使用嵌入模型做向量相似度检索，返回相关切片。嵌入模型不可用时会自动退回关键词匹配并在结果中说明；需要精确术语/型号/编号时可改用 kb_search_keyword。关联多个知识库时全部检索（可用 kb 按文件名过滤）。', kbSearch, {
       inputSchema: {
         type: 'object',
         properties: {
           query: { type: 'string', description: '检索查询' },
+          kbPath: { type: 'string', description: '单个知识库 .kb 文件的绝对路径（与 kbPaths 二选一）' },
+          kbPaths: { type: 'array', items: { type: 'string' }, description: '多个知识库 .kb 文件的绝对路径' },
+          kb: { type: 'string', description: '可选，按知识库文件名过滤' },
+          topK: { type: 'number', description: '每个库返回切片数（默认 5）' },
+        },
+        required: ['query'],
+      },
+    }),
+  )
+  toolRegistry.register(
+    defineTool('kb_search_keyword', '关键词检索本地知识库（.kb）：使用本地 BM25/关键词匹配，不调用嵌入模型。适合精确术语、型号、代码、编号等字面匹配；语义检索不可用或想快速查精确词时可直接选择本工具。', kbSearchKeyword, {
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '关键词/短语（可传多个词；不是自然语言问句也可以）' },
           kbPath: { type: 'string', description: '单个知识库 .kb 文件的绝对路径（与 kbPaths 二选一）' },
           kbPaths: { type: 'array', items: { type: 'string' }, description: '多个知识库 .kb 文件的绝对路径' },
           kb: { type: 'string', description: '可选，按知识库文件名过滤' },
@@ -5417,7 +5591,7 @@ export function registerCoreTools(): void {
 
   // PTC（Code Mode）：程序化工具调用。模型不逐个调用工具，而是写一段 TS 程序用 ctx SDK 组合多步操作。
   toolRegistry.register(
-    defineTool('run_code', RUN_CODE_DESCRIPTION, runCodeHandler, {
+    defineTool('run_code', RUN_CODE_DESCRIPTION, runCodeWithExecutionApproval, {
       inputSchema: RUN_CODE_INPUT_SCHEMA,
     }),
   )
@@ -5457,6 +5631,7 @@ export function registerCoreTools(): void {
     job_output: 360_000,
     job_kill: 30_000,
     kb_search: 60_000,
+    kb_search_keyword: 30_000,
     skill: 30_000,
     export_word: 120_000,
     update_plan: 15_000,

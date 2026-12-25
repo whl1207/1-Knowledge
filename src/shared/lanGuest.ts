@@ -80,6 +80,7 @@ export const LAN_GUEST_READONLY_TOOLS: string[] = [
   'search_files',
   'glob',
   'kb_search',
+  'kb_search_keyword',
   'web_search',
   'web_fetch',
 ]

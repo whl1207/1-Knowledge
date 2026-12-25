@@ -153,10 +153,9 @@ export function toolGateReason(tool: string, env: ToolGateEnv = {}, zh = true): 
   if (env.supportsVision === false && (name === 'read_image' || name === 'browser_screenshot')) {
     return zh ? '当前模型不支持图片输入' : 'Current model cannot take images'
   }
-  if (env.sandboxMode === 'safe' && (name === 'shell' || ['write_file', 'replace_in_file', 'multi_replace', 'apply_patch'].includes(name))) {
-    return zh ? '「只读」沙箱模式不可写入 / 执行命令' : 'Writes and shell are disabled in read-only sandbox mode'
-  }
-  if (env.hasKnowledge === false && name === 'kb_search') {
+  // 沙箱模式不再从工具清单里静态删工具：read-only 下仍让模型看到 write_file/shell，
+  // 调用时由统一策略返回 SANDBOX_DENIED 与提权指引（DSH 的 read-only + ask 语义）。
+  if (env.hasKnowledge === false && (name === 'kb_search' || name === 'kb_search_keyword')) {
     return zh ? '未关联知识库' : 'No knowledge base linked'
   }
   if (env.hasMcpServers === false && name === 'mcp_call') {

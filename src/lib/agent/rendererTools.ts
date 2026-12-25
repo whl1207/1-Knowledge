@@ -36,6 +36,7 @@ import { normalizeRunReport, runReportStateLabel } from '@/shared/agentRunReport
 import { enabledWebFetchChannels, normalizeWebFetchConfig, webFetchChannelMeta } from '@/shared/webFetch'
 import { isBotChallengePage } from '@/shared/webFetchHelpers'
 import { runDeepSeekFetchApi } from '@/shared/deepseekApi'
+import { keywordSearchBlocks } from '@/services/learningSearch'
 import type { TodoItem, AskUserAnswer, AskUserQuestion, RunReport } from '@/types/agent'
 
 export interface RendererToolResult {
@@ -71,7 +72,7 @@ export interface RendererToolContext {
 /** 渲染层能执行的工具（其余一律不暴露给模型） */
 export const RENDERER_TOOL_NAMES = [
   'read_file', 'write_file', 'replace_in_file', 'multi_replace',
-  'list_dir', 'search_files', 'glob', 'kb_search',
+  'list_dir', 'search_files', 'glob', 'kb_search', 'kb_search_keyword',
   'web_fetch', 'web_search',
   'ask_user', 'update_plan', 'update_todo', 'exit_plan_mode', 'report_run',
 ] as const
@@ -103,7 +104,7 @@ const HOST_ONLY_HINTS: Record<string, string> = {
 export function hostOnlyToolError(name: string): string {
   const hint = HOST_ONLY_HINTS[String(name || '')]
   return hint
-    ? `工具 ${name} 在当前环境（手机 / 网页）不可用：${hint}。请改用可用工具（read_file / write_file / replace_in_file / list_dir / search_files / kb_search / web_fetch / web_search / ask_user / update_plan / update_todo）完成任务。`
+    ? `工具 ${name} 在当前环境（手机 / 网页）不可用：${hint}。请改用可用工具（read_file / write_file / replace_in_file / list_dir / search_files / kb_search / kb_search_keyword / web_fetch / web_search / ask_user / update_plan / update_todo）完成任务。`
     : `工具 ${name} 在当前环境（手机 / 网页）不可用，请改用可用工具完成任务。`
 }
 
@@ -176,6 +177,11 @@ const SCHEMAS: Record<string, any> = {
   kb_search: fn('kb_search', '从本地知识库文件（.kb）检索与查询相关的知识切片。', {
     query: str('检索问题'),
     kb: str('按知识库文件名过滤（可选）'),
+  }, ['query']),
+  kb_search_keyword: fn('kb_search_keyword', '关键词检索本地知识库（.kb）：本地 BM25/关键词匹配，不调用嵌入模型；适合精确术语、型号、编号或语义检索不可用时。', {
+    query: str('关键词或短语'),
+    kb: str('按知识库文件名过滤（可选）'),
+    topK: num('每个库返回切片数（默认 5，最大 20）'),
   }, ['query']),
   web_fetch: fn('web_fetch', '获取网页正文并转为 Markdown（保留链接、标题、列表与表格；相对地址已补成绝对 URL，可直接用于下一步抓取）。按「设置 → 工具 → 抓取」开启的通道依次回退；手机 / 网页端支持直接访问与 DeepSeek Fetch。', {
     url: str('要抓取的网页地址（http/https）'),
@@ -774,6 +780,44 @@ async function toolKbSearch(input: any, ctx: RendererToolContext): Promise<Rende
   }
 }
 
+/** 关键词检索（不调用嵌入模型；移动端/网页端与桌面端返回同一形状） */
+async function toolKbSearchKeyword(input: any, ctx: RendererToolContext): Promise<RendererToolResult> {
+  const query = String(input?.query ?? '').trim()
+  if (!query) return { ok: false, error: 'query 参数必填' }
+  const wanted = String(input?.kb || '').trim().toLowerCase()
+  const paths = (ctx.kbPaths || []).filter((p) => !wanted || nameOf(p).toLowerCase().includes(wanted))
+  if (!paths.length) return { ok: false, error: '当前会话没有关联知识库文件（.kb）：请在智能体预设里关联知识库后再试' }
+  const topK = Math.max(1, Math.min(20, Math.floor(Number(input?.topK) || ctx.kbTopK || 5)))
+  const allBlocks: any[] = []
+  let context = ''
+  for (const kbPath of paths) {
+    try {
+      const data = JSON.parse(await getPlatform().fs.readText(kbPath))
+      const blocks = (Array.isArray(data?.blocks) ? data.blocks : [])
+        .map((b: any) => ({ label: String(b?.label || ''), content: String(b?.A || '') }))
+        .filter((b: any) => b.content.trim())
+      const kw = keywordSearchBlocks(query, blocks, topK)
+      if (!kw.length) continue
+      allBlocks.push(...kw)
+      context += `【知识库：${nameOf(kbPath)}】（关键词检索 · BM25）\n${kw.map((b: any) => String(b.content)).join('\n')}\n`
+    } catch { /* 单个库不可读不影响其它库 */ }
+  }
+  if (!allBlocks.length) return { ok: false, error: `关键词检索未命中「${query}」。可换用更精确的词、编号或型号重试，或改用 kb_search 做语义检索。` }
+  const preview = context.length > 6000 ? context.slice(0, 6000) + '\n...(内容过长已截断)' : context
+  return {
+    ok: true,
+    value: {
+      query,
+      kbPaths: paths,
+      mode: 'keyword',
+      count: allBlocks.length,
+      context: preview,
+      blocks: allBlocks.slice(0, 10),
+      modelText: `关键词检索「${query}」（${allBlocks.length} 段匹配切片）\n${preview}`,
+    },
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 联网（渲染层 fetch；受浏览器同源策略约束，失败时给出可操作提示）
 // ---------------------------------------------------------------------------
@@ -999,6 +1043,7 @@ export async function executeRendererTool(
       case 'search_files': return await toolSearchFiles(input, ctx)
       case 'glob': return await toolGlob(input, ctx)
       case 'kb_search': return await toolKbSearch(input, ctx)
+      case 'kb_search_keyword': return await toolKbSearchKeyword(input, ctx)
       case 'web_fetch': return await toolWebFetch(input)
       case 'web_search': return await toolWebSearch(input)
       case 'ask_user': return await toolAskUser(input, ctx)

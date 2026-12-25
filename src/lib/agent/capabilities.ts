@@ -42,7 +42,7 @@ export const CAPABILITY_TOOL_SLOTS: CapabilityToolSlot[] = [
   // 运行状态上报（report_run）：结构化 Report → 「待我处理」面板的 blocked/ready 两类来源
   { key: 'reportStatus', defaultOn: true, tools: ['report_run'] },
   { key: 'mcpAccess', tools: ['mcp_call'] },
-  { key: 'accessKnowledgeBase', needsKnowledgeFiles: true, tools: ['kb_search'] },
+  { key: 'accessKnowledgeBase', needsKnowledgeFiles: true, tools: ['kb_search', 'kb_search_keyword'] },
   { key: 'readFiles', tools: ['read_file', 'read_image', 'search_files', 'glob', 'working_directory'] },
   { key: 'listDirs', tools: ['list_dir'] },
   { key: 'writeFiles', tools: ['write_file', 'replace_in_file', 'multi_replace', 'apply_patch'] },
@@ -171,11 +171,14 @@ export function toolsFromCapabilities(
     const set = new Set<string>(base)
     // 历史语义保持一致：知识库检索需已关联文件才真正注入（避免“开了检索却无库可检”）
     const hasKb = Array.isArray(caps.knowledgeBaseFiles) && caps.knowledgeBaseFiles.length
-    if (!hasKb) set.delete('kb_search')
+    if (!hasKb) { set.delete('kb_search'); set.delete('kb_search_keyword') }
     // 兼容旧路径（图谱等直接置 accessKnowledgeBase=true 并关联文件、未同步工具集）：
     // 只要“访问知识库能力 + 已关联文件”成立即注入 kb_search，避免模型检索失效。
     // 自动模式下不反向补：用户没选知识域就不该被能力槽镜像塞进来。
-    if (!autoMode && hasKb && caps.accessKnowledgeBase && !set.has('kb_search')) set.add('kb_search')
+    if (!autoMode && hasKb && caps.accessKnowledgeBase && !set.has('kb_search')) {
+      set.add('kb_search')
+      set.add('kb_search_keyword')
+    }
     // 子代理整族一起开：run_subagent 的后台模式要靠 job_output 收结果、job_kill 停止，
     // 只开 run_subagent 会让模型拿到一个永远收不到结果的 jobId。
     if (set.has('run_subagent')) { set.add('job_output'); set.add('job_kill') }

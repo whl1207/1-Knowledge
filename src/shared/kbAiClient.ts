@@ -18,6 +18,15 @@ import { AIUtils } from '@/services/ai-utils'
 import { deepSeekConfig, deepSeekStyleOf, normalizeLlmType } from '@/shared/llmSources'
 import { aikmDsh, aikmIpcAvailable } from '@/lib/aikmIpc'
 
+/**
+ * 宿主凭据解析器（主进程注入）：主进程里的知识库检索（kb_search）也使用
+ * `apiKeyRef`，但拿不到渲染层的 `window.dsh.credentials`；注入后与渲染层同源。
+ */
+let hostCredentialResolver: ((ref: string) => string | null | undefined) | null = null
+export function setKbHostCredentialResolver(resolver: ((ref: string) => string | null | undefined) | null): void {
+  hostCredentialResolver = resolver
+}
+
 // ==================== 类型定义 ====================
 
 export type KbProvider =
@@ -155,6 +164,12 @@ async function resolveApiKey(config: any): Promise<string> {
       }
     } catch (e) {
       console.warn('[kbAi] 凭据解析失败:', e)
+    }
+    try {
+      const value = hostCredentialResolver?.(ref.trim())
+      if (value) return value
+    } catch (e) {
+      console.warn('[kbAi] 主进程凭据解析失败:', e)
     }
   }
   return config?.api_key || ''
@@ -590,7 +605,12 @@ export function embeddingFallbackSetting(llm: any): EmbedFallbackSetting {
  * 返回 undefined = 未配置/关闭/该来源没有可用嵌入模型 → 调用方按原逻辑报错。
  */
 export function buildEmbedFallbackFromStore(store: any): EmbedFallbackSpec | undefined {
-  const llm = store?.AIconfig?.llm || {}
+  return buildEmbedFallbackFromLlm(store?.AIconfig?.llm || {})
+}
+
+/** 与 buildEmbedFallbackFromStore 同义，直接接收 `store.AIconfig.llm`（主进程 Agent 上下文里有它）。 */
+export function buildEmbedFallbackFromLlm(llm: any): EmbedFallbackSpec | undefined {
+  llm = llm || {}
   const { llmType, model } = embeddingFallbackSetting(llm)
   if (!llmType) return undefined
   const cfg = getProviderConfig(llm, llmType, llm?.embeddingFallback?.customSourceId ?? null) || {}
@@ -598,6 +618,45 @@ export function buildEmbedFallbackFromStore(store: any): EmbedFallbackSpec | und
   const embed = String(model || cfg.embed_model || (llmType === 'ollama' ? 'nomic-embed-text:latest' : '')).trim()
   if (!embed) return undefined
   return { llmType: llmType as KbProvider, config: cfg, embed }
+}
+
+/** AgentOptions.retrieval 的形状（给 kb_search / rendererAgent.kb_search 共用） */
+export interface KbRetrievalHints {
+  llmType: string
+  providerConfig?: any
+  embedModel?: string
+  chatModel?: string
+  processModel?: string
+  embedFallbackType?: string
+  embedFallbackProviderConfig?: any
+  embedFallbackModel?: string
+}
+
+/**
+ * 由当前模型配置构造知识库检索参数：模型来源与当前聊天/预设一致，
+ * 并携带设置页的「嵌入兜底」来源与模型。
+ *
+ * 以前 useAgentRun / presetOptions 构建 AgentOptions 时漏了 `retrieval`，
+ * 主进程 kb_search 退回默认 ollama，其它来源即使配置了兜底嵌入也用不上。
+ */
+export function buildKbRetrievalOptions(
+  llm: any,
+  opts: { providerType?: string; providerConfig?: any; chatModel?: string } = {},
+): KbRetrievalHints {
+  llm = llm || {}
+  const llmType = normalizeLlmType(String(opts.providerType || llm.type || 'ollama'))
+  const providerConfig = opts.providerConfig || getProviderConfig(llm, llmType) || {}
+  const fb = buildEmbedFallbackFromLlm(llm)
+  return {
+    llmType,
+    providerConfig,
+    ...(opts.chatModel ? { chatModel: String(opts.chatModel) } : {}),
+    ...(fb ? {
+      embedFallbackType: fb.llmType,
+      embedFallbackProviderConfig: fb.config,
+      embedFallbackModel: fb.embed,
+    } : {}),
+  }
 }
 
 /** 从「模型 ref」组装 KbModelSpec（knowRAG.vue / testManager.vue 通用） */

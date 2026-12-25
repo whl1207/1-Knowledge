@@ -47,7 +47,7 @@ import { guardPreload } from './preload-guard'
 import { FS_LIST_SKIP, boundedTreeScan, invalidateDirCache, readDirPage, searchNamesWalk } from './fs-list'
 // 右侧栏「终端」标签的后端：真 PTY（node-pty，见 terminal-service.ts）
 import { disposeAllTerminals, registerTerminalIpc } from './terminal-service'
-import { resolvePolicy, isShellAllowed } from './sandbox-policy'
+import { resolvePolicy, isShellAllowed, pythonEnforcementReport, shellEnforcementReport } from './sandbox-policy'
 import { credentialStore } from './credentials'
 import { flowAwareExt } from './file-ext'
 import { mcpService } from './mcp-service'
@@ -84,7 +84,8 @@ import {
   dismissShellJobForUi,
 } from './tools'
 import { setAgentBroadcast } from './agent-loop'
-import { setKbVectorDbAdapter } from '@/shared/kbRetrieval'
+import { setKbTextReader, setKbVectorDbAdapter } from '@/shared/kbRetrieval'
+import { setKbHostCredentialResolver } from '@/shared/kbAiClient'
 import { isVectorStoreAvailable, kbdbPathFor, openCachedKbVectorStore } from './kb-vector-store'
 // 插件宿主（P0）：插件工具必须在建窗口/建会话之前注册好，见 app.whenReady
 import { initPluginHost, registerPluginIpc } from './plugin-ipc'
@@ -4262,13 +4263,14 @@ ipcMain.handle('executePython', async (event, params) => {
     // 兼容旧 boolean（true=trusted, false=safe）；未知输入 fail-closed 到 safe）
     const policy = resolvePolicy(environment, { workspaceRoot: cwd })
     const sandboxMode = policy.mode
+    const enforcementReport = pythonEnforcementReport(policy)
     
-    logInfo('main', `python sandbox: mode=${sandboxMode} enforcement=${policy.enforcement}`)
+    logInfo('main', `python sandbox: mode=${sandboxMode} backend=${enforcementReport.backend} enforcement=${enforcementReport.enforcement}`)
     try {
-      // trusted → 直接执行；safe/workspace → 安全检查（workspace 放行文件写入与网络）
-      const result = sandboxMode === 'trusted'
+      // danger-full-access → 直接执行；read-only/workspace-write → 解释器级检查（保留旧 python-service 三态别名）
+      const result = sandboxMode === 'danger-full-access'
         ? await trustedPythonService.executeCode(code, '', cwd)
-        : await pythonService.executeCode(code, '', cwd, sandboxMode)
+        : await pythonService.executeCode(code, '', cwd, policy.legacyMode as 'safe' | 'workspace')
       
       logInfo('main', `${sandboxMode} python finished`, {
         success: result.success,
@@ -4287,6 +4289,7 @@ ipcMain.handle('executePython', async (event, params) => {
         cwd: cwd || process.cwd(),
         // 沙箱策略报告（路线图 2.5：统一策略解析 + enforcement 报告）
         sandbox: policy,
+        enforcementReport,
       }
     } catch (error: any) {
       console.error(`[主进程] ${sandboxMode} 环境执行异常:`, error)
@@ -4318,10 +4321,10 @@ ipcMain.handle('executeShell', async (event, params) => {
     // 沙箱策略统一（路线图 2.5）：shell 是最高危执行面，仅 trusted 放行（fail-closed）
     const policy = resolvePolicy(environment, { workspaceRoot: cwd })
     if (!isShellAllowed(policy)) {
-      const msg = `shell 执行被沙箱策略拒绝：当前模式 ${policy.mode}（enforcement: ${policy.enforcement}）。` +
-        `仅「完全访问（trusted）」模式允许执行 shell 命令，可在「设置 → 通用 → 其他 → 安全策略」中切换。`
+      const msg = `shell 执行被策略拒绝：当前模式 ${policy.mode}（direct-shell 后端仅在 danger-full-access 下放行）。` +
+        `可在当前聊天输入区切换权限，或由工具发起一次性审批。`
       console.warn(`[主进程] ${msg}`)
-      return { success: false, error: msg, sandbox: policy, denied: true }
+      return { success: false, error: msg, sandbox: policy, enforcementReport: shellEnforcementReport(policy), denied: true }
     }
     const result = await shellService.executeCommand(command, { cwd })
     logInfo('main', 'shell finished', {
@@ -4336,6 +4339,7 @@ ipcMain.handle('executeShell', async (event, params) => {
       // 工作目录（默认工作区根目录，未提供时为主进程 cwd）
       cwd: cwd || process.cwd(),
       sandbox: policy,
+      enforcementReport: shellEnforcementReport(policy),
     }
   } catch (error: any) {
     console.error('[主进程] shell 执行异常:', error)
@@ -5798,6 +5802,10 @@ function extractProxyAssistantText(raw: string): string {
  * 没有 node:sqlite 的运行时直接跳过，检索自动回退 `.kb` 内联向量。
  */
 function registerKbVectorAdapter(): void {
+  // 主进程知识库检索（kb_search）不能走渲染层 getPlatform().fs.readText：注入 Node fs，
+  // 以及主进程凭据解析器（apiKeyRef → 明文，供云端嵌入/对话模型使用）。
+  setKbTextReader(async (kbPath: string) => String(await fs.promises.readFile(kbPath, 'utf8')))
+  setKbHostCredentialResolver((ref: string) => credentialStore.resolveValue(ref))
   if (!isVectorStoreAvailable()) return
   setKbVectorDbAdapter({
     async has(kbPath: string): Promise<boolean> {

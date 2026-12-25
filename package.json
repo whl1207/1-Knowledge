@@ -1,6 +1,6 @@
 {
   "name": "knowledge",
-  "version": "6.12.23",
+  "version": "6.12.25",
   "main": "dist-electron/main/index.js",
   "description": "AI Knowledge management Software",
   "author": "whl",

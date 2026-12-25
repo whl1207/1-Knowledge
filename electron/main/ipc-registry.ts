@@ -294,6 +294,7 @@ registerIpc('agentMcp:status', () => getAgentMcpStatusTable())
   registerIpc('schedule:run', (payload) => schedule.runTaskNow(String(payload?.id || '')))
   registerIpc('schedule:pending', () => ({ items: schedule.pendingDeliveries() }))
   registerIpc('schedule:ack', (payload) => schedule.ackDelivery(payload))
+  registerIpc('schedule:reportExecution', (payload) => schedule.reportExecution(payload))
   registerIpc('schedule:deleteInactive', () => schedule.deleteInactive())
   registerIpc('schedule:chatDisposed', (payload) => schedule.disposeForChat(String(payload?.chatId || '')))
   /** 读外部会话的全部事件（首页导入记录用） */

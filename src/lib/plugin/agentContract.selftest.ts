@@ -36,7 +36,7 @@ export interface AgentContractCase {
 /** 危险工具的"必须被拒"清单（零权限插件下） */
 const MUST_BE_DENIED_WHEN_UNPRIVILEGED = [
   'read_file', 'search_files', 'list_dir', 'write_file', 'replace_in_file', 'multi_replace',
-  'run_code', 'shell', 'mcp_call', 'skill', 'run_subagent', 'job_output', 'job_kill', 'kb_search',
+  'run_code', 'shell', 'mcp_call', 'skill', 'run_subagent', 'job_output', 'job_kill', 'kb_search', 'kb_search_keyword',
 ]
 
 export function runAgentContractSelfTest(): AgentContractCase[] {

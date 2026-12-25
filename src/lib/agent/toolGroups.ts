@@ -69,7 +69,7 @@ export const TOOL_GROUPS: readonly ToolGroupDef[] = [
     labelZh: '知识与技能',
     labelEn: 'Knowledge & Skills',
     icon: 'fa-cubes',
-    tools: ['kb_search', 'skill'],
+    tools: ['kb_search', 'kb_search_keyword', 'skill'],
   },
   {
     id: 'subagent',

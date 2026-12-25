@@ -129,7 +129,11 @@ export interface AgentOptions {
    * 由统一策略解析（sandbox-policy）决定 run_code/shell 的放行级别；
    * 缺省视为 'safe'（fail-closed）。
    */
-  sandboxMode?: 'safe' | 'workspace' | 'trusted'
+  sandboxMode?: 'safe' | 'workspace' | 'trusted' | 'read-only' | 'workspace-write' | 'danger-full-access'
+  /** 本次运行的审批策略：ask=敏感操作询问用户；never=拒绝一切需要审批的操作（无人值守/子代理） */
+  approvalPolicy?: 'ask' | 'never'
+  /** 子代理树根的 agent/session id（根代理创建子代理时写入子代理 options；不持久化到普通聊天） */
+  subagentRootId?: string
   /**
    * 本次会话生效的上下文窗口上限（tokens）：由渲染层用 `resolveLimitFor()`
    * （与主页圆环同源：手填 > 已加载实例探测值 > 记住值 > 模型上限 > 来源默认）解析后传入。

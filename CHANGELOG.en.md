@@ -7,6 +7,28 @@
 
 ---
 
+## 2026-12-25
+
+### Added
+
+- **KB keyword search**: added the standalone `kb_search_keyword` tool, which retrieves slices with local BM25/keyword matching without calling an embedding model, so the model can choose between semantic and keyword retrieval.
+- **Scheduled tasks continue in their original chat**: due runs enter a durable inbox and start a turn in the target chat even when it is not in the foreground or is busy, without starting the same occurrence twice.
+- **Continuable subagents**: subagents now have stable names and tree paths, root-scoped concurrency limits, and persisted sessions; background subagents can be continued and original sessions can be resumed after app restart.
+- **Session permissions picker**: the home composer now offers Read only, Workspace write and Full access presets that bundle the sandbox mode with the approval policy and pin the choice to the current chat; the Settings option is now the default for new chats.
+- **Messaging a running subagent**: `resume_subagent` now injects the message as Steer at the running child's next step boundary without interrupting its current work, while idle or restarted children still resume their original session.
+
+### Fixed
+
+- **Agent KB semantic retrieval**: fixed `kb_search` in Agent mode failing to read the `.kb` file and falling back to keyword matching; it now uses the same embedding model and embedding-fallback settings as Knowledge Base mode.
+- **Embedding fallback**: when the default source has no usable embedding model or embedding fails, retrieval now switches to the configured fallback embedding source and retries.
+- **Thinking-step rendering**: expanded thinking blocks no longer show excessive blank lines from extra newlines; Markdown paragraphs render normally while code blocks keep their formatting.
+- **Context compaction retries**: oversized summary requests or truncated summaries now shrink input, tighten tool transcripts and retry, falling back to a deterministic index only when all attempts fail.
+- **Approval and escalation isolation**: sensitive operations use one-shot approval with an audit trail; subagents cannot escalate themselves, and a `run_code` grant applies only to that program and its nested tool calls.
+- **Unified policy and truthful enforcement reports**: file writes now share one policy that rejects read-only or out-of-scope paths, and tool results report the actual backend and enforcement level instead of presenting policy intent as OS-level isolation.
+- **Scheduled task status and failure visibility**: the renderer now reports execution status directly, and exhausted retries leave a clear failure message in the target chat and UI instead of silently giving up.
+
+---
+
 ## 2026-12-24
 
 ### Fixed

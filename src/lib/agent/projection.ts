@@ -183,7 +183,7 @@ export function projectStepsToUnits(msg: any, v: any, opts?: StepProjectionOptio
 export function projectKbInfo(msg: any, v: any, processed: Set<string>): void {
   for (const step of v.steps || []) {
     for (const tc of step.toolCalls || []) {
-      if (tc.name !== 'kb_search' || tc.status !== 'success' || processed.has(tc.callId)) continue
+      if ((tc.name !== 'kb_search' && tc.name !== 'kb_search_keyword') || tc.status !== 'success' || processed.has(tc.callId)) continue
       processed.add(tc.callId)
       const val = tc.result?.value ?? tc.result
       const blocks = Array.isArray(val?.blocks) ? val.blocks : []

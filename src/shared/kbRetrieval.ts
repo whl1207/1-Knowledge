@@ -40,6 +40,15 @@ export function setKbVectorDbAdapter(adapter: KbVectorDbAdapter | null): void {
 }
 
 /**
+ * `.kb` 文件读取器。渲染层默认走 getPlatform().fs（Electron 经 IPC）；
+ * 主进程（kb_search 工具）没有渲染层平台，需要由宿主注入 Node fs 读取。
+ */
+let kbTextReader: ((kbPath: string) => Promise<string>) | null = null
+export function setKbTextReader(reader: ((kbPath: string) => Promise<string>) | null): void {
+  kbTextReader = reader
+}
+
+/**
  * 构造「查询向量 → 库内候选切片分」。
 
  * 供 `RetrievalServices.querySliceScores` 使用：dense_score 在每次子查询/多跳时
@@ -419,21 +428,28 @@ export async function retrieveKnowledge(
     // 3. 确定使用的嵌入模型：显式指定 > 知识库(.kb)配置 > 当前来源默认嵌入模型 > 自动探测
     //    （home 等调用方优先使用 .kb 文件里记录的嵌入模型，保证与已存向量维度一致）
     //    当前来源未配置嵌入模型（如 DeepSeek）时，嵌入整体回退到 Ollama；聊天/处理仍用当前来源。
-    const embedSpec = effectiveEmbedSpec(spec)
-    const usingFallbackEmbed = embedSpec !== spec
-    const preferredEmbed = usingFallbackEmbed
-      ? (config.embedModel || kbConfig?.embedModel || embedSpec.embed || '')
-      : (config.embedModel || kbConfig?.embedModel || spec.config?.embed_model || '')
-    const effectiveEmbedModel = await determineEmbedModel(
-      embedSpec,
-      preferredEmbed,
-      config.missingModelStrategy,
-      config.fallbackModels
+    //    先用当前来源/知识库首选嵌入；模型列表不可用、指定模型不可用或实际向量化失败时，
+    //    若设置页配置了「嵌入兜底」来源，自动改用兜底来源与模型再检索。
+    const { embedSpec, embedModel: effectiveEmbedModel, queryEmbedding, usedFallback: usedFallbackEmbed } = await selectEmbeddingAndEmbedQuery(
+      spec,
+      effectiveEmbedSpec(spec),
+      config,
+      kbConfig,
+      query,
     )
-    embedSpec.embed = effectiveEmbedModel
     spec.embed = effectiveEmbedModel
     if (!spec.chat) spec.chat = spec.config?.model || effectiveEmbedModel
     if (!spec.process) spec.process = spec.config?.model || spec.chat
+    // 兜底嵌入模型与知识库创建时的模型不一致 → 已存向量不可用，改为在内存中按兜底模型重算，
+    // 否则不同向量空间/维度的余弦分数没有意义（旧 .kbdb / 内联向量都不能混用）。
+    const storedEmbedModel = String(kbConfig?.embedModel || '')
+    const invalidateStoredVectors = usedFallbackEmbed && storedEmbedModel !== effectiveEmbedModel
+    if (invalidateStoredVectors) {
+      for (const b of blocks as any[]) b.A_vector = undefined
+      for (const e of fileSummaries.values()) e.vector = undefined
+      for (const e of fileIndex.values()) e.vector = undefined
+      for (const q of (questions || []) as any[]) q.qVector = undefined
+    }
 
     // 向量库模型校验：换过嵌入模型后旧库向量语义/维度不一致，检索会"能跑但变差"
     const storeModel = String((kbConfig as any)?.vectorStore?.model || '')
@@ -447,7 +463,7 @@ export async function retrieveKnowledge(
     //     - 有内联向量且库不完整：退回原来的内联计算（避免部分索引漏检）。
     const hasInlineBlockVectors = blocks.some((b: any) => Array.isArray(b?.A_vector) && b.A_vector.length > 0)
     let vectorDbCount = 0
-    if (vectorDbAdapter) {
+    if (vectorDbAdapter && !invalidateStoredVectors) {
       try {
         vectorDbCount = await vectorDbAdapter.count(kbPath)
       } catch {
@@ -486,15 +502,7 @@ export async function retrieveKnowledge(
       }
     }
 
-    // 5. 计算查询向量
-    const queryEmbeddings = await kbAi.embed(embedSpec, query)
-    const queryEmbedding = queryEmbeddings?.[0]
-
-    if (!queryEmbedding) {
-      throw new Error('查询向量化失败')
-    }
-
-    // 5.5 向量库（.kbdb）：只把 topN 候选切片的向量取回来，参与后续打分。
+    // 5. 查询向量已在上面的嵌入选择阶段计算（含失败切换兜底）；这里只处理向量库候选回填。
     //     `.kb` 里仍有内联向量时 useVectorDb=false，完全走原路径；只有 3.2（不再内联）才走这里。
     if (useVectorDb && vectorDbAdapter) {
       try {
@@ -669,7 +677,9 @@ export async function loadKnowledgeBase(kbPath: string): Promise<{
   communityResult?: any
 }> {
   try {
-    const content = await getPlatform().fs.readText(kbPath)
+    // 主进程：使用宿主注入的 Node fs 读取，不能走只能在渲染层用的 getPlatform()；
+    // 渲染层：保持原路径（Electron 走 IPC，Android / Web 走各自平台实现）。
+    const content = kbTextReader ? await kbTextReader(kbPath) : await getPlatform().fs.readText(kbPath)
     const saveData = JSON.parse(content) as KnowledgeBaseData
 
     if (!saveData.blocks) {
@@ -976,6 +986,62 @@ async function determineEmbedModel(
 
     throw new ModelNotAvailableError('', [], '无法确定可用的嵌入模型')
   }
+}
+
+/**
+ * 选择嵌入规格并计算查询向量：
+ *  1. 先试当前来源/知识库首选（primarySpec）；
+ *  2. 若它没有可用模型、首选模型不可用，或实际向量化抛错，则切到设置页的
+ *     「嵌入兜底」来源/模型（spec.embedFallback）再试；
+ *  3. 返回最终嵌入规格、模型名和已经算好的查询向量，供后续向量库/内联向量共用。
+ *
+ * 只在第一次尝试失败后才消耗兜底调用；没有兜底来源时保持原错误。
+ */
+async function selectEmbeddingAndEmbedQuery(
+  spec: KbModelSpec,
+  primarySpec: KbModelSpec,
+  config: Required<RetrievalOptions>,
+  kbConfig: KnowledgeBaseConfig | undefined,
+  query: string,
+): Promise<{ embedSpec: KbModelSpec; embedModel: string; queryEmbedding: number[]; usedFallback: boolean }> {
+  const fb = spec.embedFallback
+  const fbSpec: KbModelSpec | undefined = fb?.embed
+    ? { ...spec, llmType: fb.llmType, config: fb.config, embed: fb.embed }
+    : undefined
+  // effectiveEmbedSpec 在“当前来源没有配置嵌入模型”时已经返回兜底副本；此时不再把它当 primary。
+  const primaryIsFallback = primarySpec !== spec
+  const candidates: Array<{ candidate: KbModelSpec; isFallback: boolean }> = [
+    { candidate: primarySpec, isFallback: primaryIsFallback },
+  ]
+  if (fbSpec && !primaryIsFallback) candidates.push({ candidate: fbSpec, isFallback: true })
+
+  let lastErr: any = null
+  for (let i = 0; i < candidates.length; i++) {
+    const { candidate, isFallback } = candidates[i]
+    const cand: KbModelSpec = { ...candidate, config: { ...(candidate.config || {}) } }
+    const preferred = isFallback
+      ? String(fb?.embed || cand.config?.embed_model || cand.embed || '')
+      : String(config.embedModel || kbConfig?.embedModel || cand.config?.embed_model || cand.embed || '')
+    try {
+      const model = await determineEmbedModel(
+        cand,
+        preferred,
+        config.missingModelStrategy,
+        config.fallbackModels,
+      )
+      cand.embed = model
+      const embs = await kbAi.embed(cand, query)
+      const queryEmbedding = embs?.[0]
+      if (!Array.isArray(queryEmbedding) || !queryEmbedding.length) throw new Error('查询向量化失败')
+      return { embedSpec: cand, embedModel: model, queryEmbedding, usedFallback: isFallback }
+    } catch (e: any) {
+      lastErr = e
+      if (i + 1 < candidates.length) {
+        console.warn(`[kbRetrieval] 首选嵌入模型/来源不可用（${e?.message || e}），切换兜底嵌入来源：${fb?.llmType}/${fb?.embed}`)
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || '无法确定可用的嵌入模型'))
 }
 
 /**

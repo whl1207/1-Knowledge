@@ -141,7 +141,7 @@ export function stepDefaultExpanded(mode: unknown): boolean {
 const EDIT_TOOLS = new Set(['write_file', 'replace_in_file', 'multi_replace'])
 
 /** 读取类工具：优先展示结果 */
-const RESULT_FIRST_TOOLS = new Set(['read_file', 'search_files', 'glob', 'list_dir', 'read_image', 'kb_search'])
+const RESULT_FIRST_TOOLS = new Set(['read_file', 'search_files', 'glob', 'list_dir', 'read_image', 'kb_search', 'kb_search_keyword'])
 
 export function isEditTool(name: unknown): boolean {
   return EDIT_TOOLS.has(String(name || ''))

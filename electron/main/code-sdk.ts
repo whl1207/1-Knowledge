@@ -27,7 +27,8 @@ import type { ToolExecutionContext, ToolResult } from '@/types/tool'
 export const RUN_CODE_DESCRIPTION =
   '执行一段由模型编写的 TypeScript 程序（Code Mode）。' +
   'code 是 async TypeScript 函数的函数体（仅可擦除语法），程序内通过生成的 tools SDK 调用工具；' +
-  '只有 run_code 可被直接调用。返回 { result, logs, toolCalls }。'
+  '只有 run_code 可被直接调用。返回 { result, logs, toolCalls }。' +
+  '需要更高文件/执行权限时，可带 sandbox_permissions:"escalate" 与 justification 申请本次程序级提权；获批后仅本次程序及其 tools.* 子调用沿用，不改会话设置。'
 
 export const RUN_CODE_INPUT_SCHEMA: Record<string, unknown> = {
   type: 'object',
@@ -40,6 +41,8 @@ export const RUN_CODE_INPUT_SCHEMA: Record<string, unknown> = {
     },
     description: { type: 'string', description: '程序所做内容的简短摘要' },
     timeoutMs: { type: 'number', description: '可选：本次执行超时（毫秒，默认 120000，最大 300000；不会完全关闭 deadline）' },
+    sandbox_permissions: { type: 'string', enum: ['escalate'], description: '可选：本次程序需要沙箱提权时传 escalate（需要 justification；用户批准后仅本次程序内生效，子代理不能使用）' },
+    justification: { type: 'string', description: '可选：申请提权的原因，向用户说明为什么本次程序需要更高权限' },
   },
   required: ['code', 'description'],
 }

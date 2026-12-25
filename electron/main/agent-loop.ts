@@ -74,6 +74,8 @@ import { isImageUnsupportedError, modelSupportsVision } from '@/shared/visionSup
 import {
   COMPACT_KEEP_TURNS,
   COMPACT_MIN_DROP,
+  COMPACT_MAX_TRANSCRIPT_CHARS,
+  COMPACT_PER_MESSAGE_CHARS,
   COMPACT_RETAIN_RATIO,
   COMPACT_RETRIES,
   COMPACT_SYSTEM_PROMPT,
@@ -494,6 +496,7 @@ const PARALLEL_SAFE_TOOLS = new Set([
   'list_dir',
   'search_files',
   'kb_search',
+  'kb_search_keyword',
   'web_search',
   'web_fetch',
   'browser_snapshot',
@@ -967,14 +970,18 @@ class AgentImpl implements AgentControl {
    * running，此时 `whenIdle()` 会**立即解析**（拿到的 lastContent 是空的）。
    * 这里先等状态离开 idle（有界等待），再等收敛。
    */
-  async runOnce(content: string): Promise<string> {
+  async runOnceDetailed(content: string): Promise<{ text: string; finishReason: string }> {
     this.send(content)
     const deadline = Date.now() + 5 * 60_000
     while (!this.disposed && this._status === 'idle' && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 10))
     }
     await this.whenIdle()
-    return this.lastAssistantContent
+    return { text: this.lastAssistantContent, finishReason: this.lastFinishReason }
+  }
+
+  async runOnce(content: string): Promise<string> {
+    return (await this.runOnceDetailed(content)).text
   }
 
   async dispose(): Promise<void> {
@@ -1815,7 +1822,7 @@ class AgentImpl implements AgentControl {
       const dropped = entries.slice(plan.startIndex, plan.endIndex)
       const droppedItems = items.slice(plan.startIndex, plan.endIndex)
       const tokensBefore = droppedTokens
-      const summary = (await this.summarize(buildCompactionPrompt(droppedItems), kind)) || indexSummary(droppedItems)
+      const summary = (await this.summarizeItems(droppedItems, kind)) || indexSummary(droppedItems)
       // 压缩会遮蔽历史：把当前目标 / 检查点 / 计划标题作为一次性恢复块一起保留。
       // 这不是每轮重复的 system prompt；完整 plan 正文仍只在 plan/write / 工具历史里。
       const durable = this.durableStateBlock()
@@ -1867,34 +1874,112 @@ class AgentImpl implements AgentControl {
     }
   }
 
-  /** 生成压缩摘要（复用当前 provider / 模型；失败返回空串由调用方兜底） */
-  private async summarize(prompt: string, kind: 'auto' | 'overflow-retry' | 'manual' = 'auto'): Promise<string> {
-    try {
-      // 摘要是一次独立 LLM 调用、可能要几十秒：把流式字数节流转成进度事件，
-      // 卡片上就能显示「正在压缩上下文…（已生成 N 字）」，而不是只有一个转圈。
-      let lastEmit = 0
-      // 摘要请求绝不能继承聊天窗口的 256k 输出预算：vLLM 等严格服务端会把
-      // prompt + max_tokens 一起算进上下文，摘要请求反而容易因超限失败。
-      const summaryMaxTokens = Math.max(1024, Math.min(8192, Number(this.options.llmConfig?.maxTokens) || 8192))
-      const text = await runLlmOnce({
-        prompt,
-        systemPrompt: COMPACT_SYSTEM_PROMPT,
-        provider: this.options.provider,
-        config: this.options.config,
-        llmConfig: { ...this.options.llmConfig, maxTokens: summaryMaxTokens },
-        label: '上下文压缩',
-        onAssistantDelta: (chars) => {
-          const now = Date.now()
-          if (now - lastEmit < 300) return
-          lastEmit = now
-          this.emit('agent/compaction', { phase: 'progress', kind, chars })
-        },
-      })
-      return String(text || '').trim()
-    } catch (e: any) {
-      console.warn('[agent-compact] 摘要生成失败，改用无 LLM 兜底摘要:', e?.message || e)
-      return ''
+  /**
+   * 生成压缩摘要（复用当前 provider / 模型；失败返回空串由调用方兜底）。
+   *
+   * DSH 0.4 的稳健性要点：
+   * - 摘要请求本身先按模型窗口估算「可用输出 = 窗口 − 输入 − 25% 安全余量」，绝不把
+   *   整个聊天窗口的输出预算带进摘要请求（否则 prompt+max_tokens 先撞窗口直接失败）；
+   * - 放不下时先收紧每条/总转录上限（等价于剪枝超长工具结果），再从最旧消息开始省略，
+   *   每轮仍保留最前面的旧检查点和尽量新的尾部；省略只影响此次摘要请求，检查点仍替换整段历史；
+   * - provider 报超长时缩小输入重试；输出被 max_tokens 截断时进一步缩小输入、腾出输出空间重试；
+   * - 全部失败才返回空串，由 compact() 用确定性索引兜底，绝不让超限直接中断会话。
+   */
+  private async summarizeItems(items: BudgetMessage[], kind: 'auto' | 'overflow-retry' | 'manual' = 'auto'): Promise<string> {
+    const window = Number(this.options.contextLimit) || 0
+    const cfg: any = this.options.llmConfig || {}
+    const configuredCap = Number(cfg.maxTokens ?? cfg.max_tokens ?? this.options.config?.max_tokens ?? 8192) || 8192
+    const baseMax = Math.max(1024, Math.min(8192, configuredCap))
+    // 保留位于队首的旧检查点（多级压缩时它是更早上下文的唯一载体）；省略只从其余旧消息开始。
+    const headIsCheckpoint = items.length > 0 && /<compacted-summary>|自动检查点|自动摘要不可用/.test(String(items[0]?.content || ''))
+    const prefix = headIsCheckpoint ? [items[0]] : []
+    const rest = headIsCheckpoint ? items.slice(1) : items.slice()
+    let maxPer = COMPACT_PER_MESSAGE_CHARS
+    let maxTotal = COMPACT_MAX_TRANSCRIPT_CHARS
+    let omit = 0
+    let capLimit = baseMax
+    let lastText = ''
+    let lastEmit = 0
+    const omittedNote = (n: number) => n > 0
+      ? `\n\n注意：为适配摘要请求的上下文窗口，本次输入省略了最早的 ${n} 条消息。检查点仍会替换整段历史，请仅依据可见内容尽量保留关键信息，不要臆测被省略部分。`
+      : ''
+
+    for (let attempt = 0; attempt < 7; attempt++) {
+      const kept = [...prefix, ...rest.slice(omit)]
+      const prompt = buildCompactionPrompt(kept, { maxPerMessage: maxPer, maxTotalChars: maxTotal }) + omittedNote(omit)
+      const inputTokens = estimateTokens(COMPACT_SYSTEM_PROMPT) + estimateTokens(prompt) + 24
+      let cap = capLimit
+      if (window > 0) {
+        const room = window - inputTokens
+        const margin = Math.min(32768, Math.max(0, Math.floor(room * 0.25)))
+        cap = Math.max(512, Math.min(capLimit, room - margin))
+      }
+      const tightenTranscript = () => {
+        if (maxPer <= 800 && maxTotal <= 8000) return false
+        maxPer = Math.max(600, Math.floor(maxPer / 2))
+        maxTotal = Math.max(4000, Math.floor(maxTotal / 2))
+        return true
+      }
+      const omitOlder = (ratio: number): boolean => {
+        const remaining = rest.length - omit
+        if (remaining <= 1) return false
+        const drop = Math.max(1, Math.ceil(remaining * ratio))
+        const before = omit
+        omit = Math.min(rest.length - 1, omit + drop)
+        return omit > before
+      }
+      if (cap < 1024) {
+        if (tightenTranscript()) continue
+        if (omitOlder(0.25)) { maxPer = Math.min(maxPer, 1200); maxTotal = Math.min(maxTotal, 8000); continue }
+        console.warn(`[agent-compact] 摘要输入约 ${inputTokens} tokens，已无空间留给摘要输出（窗口 ${window}），改用索引兜底`)
+        break
+      }
+      try {
+        const res = await runLlmOnceDetailed({
+          prompt,
+          systemPrompt: COMPACT_SYSTEM_PROMPT,
+          provider: this.options.provider,
+          config: this.options.config,
+          llmConfig: { ...this.options.llmConfig, maxTokens: cap, max_tokens: cap },
+          label: '上下文压缩',
+          onAssistantDelta: (chars) => {
+            const now = Date.now()
+            if (now - lastEmit < 300) return
+            lastEmit = now
+            this.emit('agent/compaction', { phase: 'progress', kind, chars })
+          },
+        })
+        const text = String(res.text || '').trim()
+        if (res.finishReason === 'length') {
+          lastText = text || lastText
+          // 输出被截断：缩小输入让出更多输出空间后重试（而不是带着半份摘要写检查点）。
+          if (omitOlder(0.3) || tightenTranscript()) {
+            console.warn(`[agent-compact] 摘要输出触顶，缩小输入后重试（maxTokens=${cap}，已省略 ${omit} 条旧消息）`)
+            continue
+          }
+          if (lastText) return lastText
+          if (cap > 1024) { capLimit = Math.max(1024, Math.floor(cap / 2)); continue }
+          break
+        }
+        return text
+      } catch (e: any) {
+        const msg = String(e?.message || e)
+        const overflow = isContextOverflowError(msg)
+        const outputTooBig = /max_tokens|max tokens|output.*(?:limit|tokens)|too large|exceeds?.*(?:maximum|limit)/i.test(msg)
+        if (overflow || outputTooBig) {
+          if (outputTooBig && !overflow && cap > 1024) {
+            capLimit = Math.max(1024, Math.floor(cap / 2))
+            console.warn(`[agent-compact] 摘要输出上限被服务端拒绝，降低 maxTokens 后重试（${cap} → ${capLimit}）`)
+            continue
+          }
+          if (tightenTranscript()) continue
+          if (omitOlder(0.3)) continue
+        }
+        console.warn('[agent-compact] 摘要生成失败，改用无 LLM 兜底摘要:', msg)
+        break
+      }
     }
+    return lastText
   }
 
   /**
@@ -2949,6 +3034,8 @@ class AgentImpl implements AgentControl {
         // 子代理嵌套深度与调用链（tools.ts runSubagent 递归守卫读取）
         swarmDepth: (this.options as any)?.swarmDepth,
         swarmChain: (this.options as any)?.swarmChain,
+        subagentRootId: (this.options as any)?.subagentRootId || this.id,
+        approvalPolicy: (this.options as any)?.approvalPolicy || 'ask',
       signal: this.turnController?.signal,
       sandboxMode: (this.options as any).sandboxMode,
       // 技能管理中关闭的技能（skill 工具加载时校验）
@@ -3085,7 +3172,7 @@ const childAgents = new Map<string, Set<string>>()
  * provider 适配 / 凭据解析 / 重试逻辑，避免再写一套 provider 分发。
  * 用独立会话（可在「设置 → 日志」中审计），完成后立即销毁。
  */
-async function runLlmOnce(opts: {
+async function runLlmOnceDetailed(opts: {
   prompt: string
   systemPrompt?: string
   provider: string
@@ -3094,7 +3181,7 @@ async function runLlmOnce(opts: {
   label?: string
   /** 流式进度：已生成的正文总字符数（上下文压缩的摘要要用它显示进度） */
   onAssistantDelta?: (totalChars: number) => void
-}): Promise<string> {
+}): Promise<{ text: string; finishReason: string }> {
   const agent = new AgentImpl({
     systemPrompt: opts.systemPrompt,
     provider: opts.provider,
@@ -3110,10 +3197,22 @@ async function runLlmOnce(opts: {
   agents.set(agent.id, agent)
   agent.drive()
   try {
-    return await agent.runOnce(opts.prompt)
+    return await agent.runOnceDetailed(opts.prompt)
   } finally {
     await agent.dispose()
   }
+}
+
+async function runLlmOnce(opts: {
+  prompt: string
+  systemPrompt?: string
+  provider: string
+  config?: any
+  llmConfig?: any
+  label?: string
+  onAssistantDelta?: (totalChars: number) => void
+}): Promise<string> {
+  return (await runLlmOnceDetailed(opts)).text
 }
 
 /** 一次性文本生成（标题润色等旁路请求；不进入聊天会话日志）。 */
