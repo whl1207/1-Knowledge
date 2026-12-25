@@ -558,6 +558,10 @@ export async function ackDelivery(input: {
   }
   task.lastDelivery = receipt
   task.deliveryHistory = [...task.deliveryHistory, receipt].slice(-MAX_HISTORY)
+  if (receipt.chatId) {
+    const ids = Array.isArray(task.involvedChatIds) ? task.involvedChatIds : []
+    if (!ids.includes(receipt.chatId)) task.involvedChatIds = [...ids, receipt.chatId].slice(-MAX_HISTORY)
+  }
   if (task.target.kind === 'new_chat_once' && !task.target.chatId && receipt.chatId) {
     task.target.chatId = receipt.chatId
   }
@@ -611,6 +615,10 @@ export async function reportExecution(input: {
     ...(terminal ? { endedAt: now } : {}),
     ...(input.summary ? { summary: String(input.summary).slice(0, 500) } : current?.summary ? { summary: current.summary } : {}),
     ...(input.error ? { error: String(input.error).slice(0, 1000) } : {}),
+  }
+  if (input.chatId) {
+    const ids = Array.isArray(task.involvedChatIds) ? task.involvedChatIds : []
+    if (!ids.includes(input.chatId)) task.involvedChatIds = [...ids, input.chatId].slice(-MAX_HISTORY)
   }
   task.updatedAt = now
   await persist()

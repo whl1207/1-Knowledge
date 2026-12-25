@@ -31,6 +31,7 @@ import {
   defaultDockState,
   dockFileNameOf,
   dockTabTitle,
+  isDockTabKind,
   normalizeDockState,
   openBranchDockTab,
   openFileDockTab,
@@ -78,7 +79,16 @@ export function runChatDockSelfTest(): ChatDockCase[] {
   add('房间夹取：roomWidth 非法时只做固定夹取', clampDockWidthInRoom(500, 0) === 500)
   add('房间夹取：目标值非法时落回默认值', clampDockWidthInRoom('x', 800) === DOCK_DEFAULT_WIDTH)
 
-  // 2. 默认状态：空面板（与新标签页一样，用户自己选使用方式）+ 默认收起
+  // 2. 定时任务标签：单例，存档类型合法
+  {
+    const first = addDockTab(defaultDockState(), 'schedules', 9401)
+    const schedulesTab = first.tabs.find((t) => t.kind === 'schedules')
+    const second = addDockTab(first, 'schedules', 9402)
+    add('定时任务：是唯一标签，重复添加只切到已有标签', !!schedulesTab && first.tabs.filter((t) => t.kind === 'schedules').length === 1
+      && second.tabs.length === first.tabs.length && second.activeTabId === schedulesTab?.id)
+    add('定时任务：存档归一化认可 kind', isDockTabKind('schedules'))
+  }
+
   {
     const s = defaultDockState()
     add('默认：收起状态', s.open === false)
@@ -283,7 +293,7 @@ export function runChatDockSelfTest(): ChatDockCase[] {
     add('分支标签：空白页选分支 → 复用已有，空白页消失', merged.tabs.length === b2.tabs.length && activeDockTab(merged)?.kind === 'branch')
 
     const branchKinds = DOCK_TAB_KINDS.join(',')
-    add('类型：新标签页可选类型包含分支、待办、计划、轨迹、后台任务、知识召回、子智能体与电脑操作', branchKinds === 'files,terminal,browser,branch,todos,plan,trajectory,jobs,recall,subagents,cua', branchKinds)
+    add('类型：新标签页可选类型包含分支、待办、计划、轨迹、后台任务、知识召回、子智能体、电脑操作与定时任务', branchKinds === 'files,terminal,browser,branch,todos,plan,trajectory,jobs,recall,subagents,cua,schedules', branchKinds)
   add('子智能体：是单例标签，重复添加只切到已有标签', (() => {
     const first = addDockTab(defaultDockState(), 'subagents', 9301)
     const second = addDockTab(first, 'subagents', 9302)

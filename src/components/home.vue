@@ -1734,6 +1734,7 @@
       :chat-workspace="chatWorkspacePath"
       :no-workspace="noWorkspaceSelected"
       :branch-available="hasBranches"
+      :schedules-available="currentChatHasSchedules"
       :chat-id="String(currentChat.id || '')"
       :job-owner-ids="currentChatJobOwners"
       :zh="store.locales == 'zh'"
@@ -1897,6 +1898,15 @@
       <template #cua>
         <ChatDockCua :root-id="currentChat.agentSessionId || ''" :zh="store.locales == 'zh'" />
       </template>
+      <template #schedules>
+        <ChatDockSchedules
+          :tasks="currentChatScheduleTasks"
+          :chat-id="String(currentChat.id || '')"
+          :loading="currentChatSchedulesLoading"
+          :zh="store.locales == 'zh'"
+          @refresh="loadCurrentChatScheduleTasks"
+        />
+      </template>
     </ChatDock>
       </div>
     </Transition>
@@ -1990,7 +2000,8 @@
 import { aikmDsh, aikmIpcAvailable } from '@/lib/aikmIpc'
 import { loadChatArchive, loadChatIndex, loadChatById, loadChatWindowById, deleteChatById, scheduleChatArchiveSave, flushChatArchiveSync, clearChatArchive } from '@/lib/chatArchive'
 import SchedulePanel from '@/components/schedule/SchedulePanel.vue'
-import { ackScheduleDelivery, onScheduleEvent, pendingScheduleDeliveries, reportScheduleExecution, type SchedulePendingItem } from '@/lib/scheduleClient'
+import { ackScheduleDelivery, listSchedules, onScheduleEvent, pendingScheduleDeliveries, reportScheduleExecution, type SchedulePendingItem, type ScheduleTask } from '@/lib/scheduleClient'
+import { schedulesForChat } from '@/lib/chatSchedules'
 import {
   SCHEDULED_RUN_QUEUE_KEY,
   enqueueScheduledRun,
@@ -2079,6 +2090,7 @@ import ChatDockTrajectory from '@/components/home/ChatDockTrajectory.vue'
 import ChatDockRecall from '@/components/home/ChatDockRecall.vue'
 import ChatDockSubagents from '@/components/home/ChatDockSubagents.vue'
 import ChatDockCua from '@/components/home/ChatDockCua.vue'
+import ChatDockSchedules from '@/components/home/ChatDockSchedules.vue'
 import ShellJobsBadge from '@/components/home/ShellJobsBadge.vue'
 // PTC（Code Mode）：run_code 输出解析（返回值 / console 日志 / 程序内调用的工具）
 import { extractPtcRunOutput, formatPtcValue, type PtcRunOutput } from '@/lib/agent/ptc'
@@ -6761,6 +6773,37 @@ const openSchedulePanel = () => {
   showSchedulePanel.value = !showSchedulePanel.value
 }
 let unsubScheduleDeliver: (() => void) | null = null
+// 当前会话关联的定时任务：右侧快捷按钮与「定时任务」标签页的数据源。
+// 归属判断在纯函数 chatSchedules.ts 中，包含创建者、目标会话、涉及/实际投递会话。
+const currentChatScheduleTasks = ref<ScheduleTask[]>([])
+const currentChatSchedulesLoading = ref(false)
+const currentChatHasSchedules = computed(() => currentChatScheduleTasks.value.length > 0)
+let currentChatScheduleSeq = 0
+let currentChatScheduleTimer: ReturnType<typeof setInterval> | null = null
+const currentChatScheduleId = () => String(currentChat.value?.id || '')
+const loadCurrentChatScheduleTasks = async () => {
+  const seq = ++currentChatScheduleSeq
+  const chatId = currentChatScheduleId()
+  if (!chatId || !aikmIpcAvailable()) {
+    currentChatScheduleTasks.value = []
+    currentChatSchedulesLoading.value = false
+    return
+  }
+  currentChatSchedulesLoading.value = true
+  try {
+    const res = await listSchedules({ limit: 500 })
+    if (seq !== currentChatScheduleSeq) return
+    currentChatScheduleTasks.value = schedulesForChat(res?.items || [], currentChatScheduleId())
+  } catch {
+    if (seq === currentChatScheduleSeq) currentChatScheduleTasks.value = []
+  } finally {
+    if (seq === currentChatScheduleSeq) currentChatSchedulesLoading.value = false
+  }
+}
+watch(currentChatScheduleId, () => {
+  currentChatScheduleTasks.value = []
+  void loadCurrentChatScheduleTasks()
+}, { immediate: true })
 
 /** 应用任务指定的执行智能体：agentPresetId = 用该预设；agentMode='normal' = 不带预设的普通对话 */
 const applyScheduledAgent = (chat: any, tpl: any): boolean => {
@@ -7062,7 +7105,11 @@ onMounted(async () => {
   // 关窗 / 刷新前把防抖中的存档同步送出去（invoke 可能来不及，用 send）
   window.addEventListener('beforeunload', onBeforeUnloadChatArchive)
   // 自动化任务：启动补投 + 订阅主进程的到点投递
-  unsubScheduleDeliver = onScheduleEvent({ deliver: () => { void deliverScheduledPending() } })
+  unsubScheduleDeliver = onScheduleEvent({
+    changed: () => { void loadCurrentChatScheduleTasks() },
+    deliver: () => { void deliverScheduledPending() },
+  })
+  currentChatScheduleTimer = setInterval(() => { void loadCurrentChatScheduleTasks() }, 15000)
   void deliverScheduledPending()
   // 监听设置独立窗口的聊天记录变更（导入/清空）→ 从本地存档重新加载
   unsubChatsChanged = getPlatform().events.on('chats-changed', onChatsChangedRemote)
@@ -7164,6 +7211,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', onBeforeUnloadChatArchive)
   unsubScheduleDeliver?.()
   unsubScheduleDeliver = null
+  if (currentChatScheduleTimer) { clearInterval(currentChatScheduleTimer); currentChatScheduleTimer = null }
   if (scheduledFlushTimer) { clearTimeout(scheduledFlushTimer); scheduledFlushTimer = null }
   unsubChatsChanged?.()
   unsubChatsChanged = null

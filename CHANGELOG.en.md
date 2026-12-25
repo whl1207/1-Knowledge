@@ -13,6 +13,7 @@
 
 - **Computer Use on Linux**: added an X11/XWayland helper with AT-SPI tree reading plus `invoke`/`setValue`, screenshots, coordinate clicks, dragging, keys and text typing; Linux coordinate/keyboard input needs session-scoped system-input consent, AT-SPI needs `python3-gi` and `gir1.2-atspi-2.0`, and native Wayland windows remain unsupported.
 - **Automatic consent for system input requests**: the side-panel switch is now “Allow input requests” and defaults on; the first real keyboard/mouse request in a session (including Windows typing/paste, scrolling and Linux XTest input) shows a session-scoped consent question, then automatically activates the target window and runs that operation; a denial suppresses further prompts for that session, consent expires on restart or a new session, and subagents or unattended runs cannot request it.
+- **Scheduled-tasks tab for the current conversation**: when the current chat has associated tasks, the right dock shows a Scheduled tasks shortcut and a singleton tab with each task's rule, status, next run, last result, delivery history and prompt; tasks can be paused/resumed, run immediately or expanded for history, and chats created by a delivery are added to the task's associated conversations.
 
 ### Fixed
 

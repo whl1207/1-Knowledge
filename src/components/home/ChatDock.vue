@@ -59,6 +59,16 @@
         </div>
       </div>
 
+      <!-- 仅当前会话有关联的定时任务时出现：一键打开/切到「定时任务」唯一标签 -->
+      <button
+        v-if="schedulesAvailable && !tabs.some((t) => t.kind === 'schedules')"
+        class="dock-tab-schedules"
+        :title="zh ? '当前会话有定时任务，点击打开标签页查看' : 'This chat has scheduled tasks — open the tab to review them'"
+        @click.stop="emit('add', 'schedules')"
+      >
+        <i class="fa fa-clock-o"></i><span>{{ zh ? '定时任务' : 'Tasks' }}</span>
+      </button>
+
       <!-- 新建标签：与 DSH 一致，先加一张空白标签页，再在页面里选类型（不弹菜单） -->
       <button class="dock-tab-add" :title="zh ? '新建标签页' : 'New tab'" @click.stop="emit('add')">
         <i class="fa fa-plus"></i>
@@ -160,6 +170,7 @@
           <slot v-else-if="tab.kind === 'recall'" name="recall" />
           <slot v-else-if="tab.kind === 'subagents'" name="subagents" />
           <slot v-else-if="tab.kind === 'cua'" name="cua" />
+          <slot v-else-if="tab.kind === 'schedules'" name="schedules" />
           <ChatDockJobs
             v-else-if="tab.kind === 'jobs'"
             :active="tab.id === activeTabId"
@@ -252,6 +263,8 @@ const props = defineProps<{
   chatWorkspace?: string
   /** 当前聊天家族是否有分支：决定新标签页里是否出现「分支」选项 */
   branchAvailable?: boolean
+  /** 当前聊天是否关联了定时任务：决定快捷按钮和类型选择器里是否出现「定时任务」 */
+  schedulesAvailable?: boolean
   /** 当前聊天是否明确不使用工作区（文件树不再回落全局默认） */
   noWorkspace?: boolean
   /** 当前聊天 id：后台任务只展示归属本聊天的记录 */
@@ -307,6 +320,7 @@ function kindIcon(kind: ChatDockTabKind): string {
   if (kind === 'recall') return 'fa-book'
   if (kind === 'subagents') return 'fa-sitemap'
   if (kind === 'cua') return 'fa-desktop'
+  if (kind === 'schedules') return 'fa-clock-o'
   if (kind === 'new') return 'fa-plus'
   if (kind === 'file') return 'fa-file-text-o'
   return 'fa-folder-open-o'
@@ -322,6 +336,7 @@ function kindLabel(kind: ChatDockTabKind): string {
   if (kind === 'recall') return props.zh ? '知识召回' : 'Recall'
   if (kind === 'subagents') return props.zh ? '子智能体' : 'Subagents'
   if (kind === 'cua') return props.zh ? '电脑操作' : 'Computer Use'
+  if (kind === 'schedules') return props.zh ? '定时任务' : 'Scheduled tasks'
   if (kind === 'new') return props.zh ? '新标签页' : 'New tab'
   return props.zh ? '工作区' : 'Workspace'
 }
@@ -377,6 +392,11 @@ function kindHint(kind: ChatDockTabKind): string {
       ? '电脑操作：查看当前会话的桌面应用授权、键鼠请求开关、运行状态与最近操作，可撤销授权或暂停'
       : 'Computer Use: manage desktop app grants, system-input access, recent operations and pause state'
   }
+  if (kind === 'schedules') {
+    return props.zh
+      ? '定时任务：查看当前会话创建、投递或关联的任务，可暂停、立即运行和查看运行记录'
+      : 'Scheduled tasks: review tasks created for, delivered to or involving this chat; pause, run now and inspect history'
+  }
   return props.zh
     ? '工作区：浏览当前工作区的文件树，可打开文件或把路径插入输入框（要打开某个具体文件请用旁边的「文件」按钮）'
     : 'Workspace: browse the current workspace file tree, open files or insert their paths into the input box (use the adjacent File button to open a specific file)'
@@ -399,12 +419,13 @@ watch(
 const availableKinds = computed(() => DOCK_TAB_KINDS.filter((k) => {
   if (k === 'terminal' && !hasCapability('terminal')) return false
   if (k === 'branch' && !props.branchAvailable) return false
+  if (k === 'schedules' && !props.schedulesAvailable) return false
   if (isSingletonDockKind(k) && props.tabs.some((t) => t.kind === k)) return false
   return true
 }))
 /** 类型分组：常用工具 vs 唯一面板（分支 / 待办 / 计划 / 轨迹 / 后台任务） */
 const primaryKinds = computed(() => availableKinds.value.filter(k => k === 'files' || k === 'terminal' || k === 'browser'))
-const uniqueKinds = computed(() => availableKinds.value.filter(k => k === 'branch' || k === 'todos' || k === 'plan' || k === 'trajectory' || k === 'jobs' || k === 'recall' || k === 'subagents' || k === 'cua'))
+const uniqueKinds = computed(() => availableKinds.value.filter(k => k === 'branch' || k === 'todos' || k === 'plan' || k === 'trajectory' || k === 'jobs' || k === 'recall' || k === 'subagents' || k === 'cua' || k === 'schedules'))
 /** 空面板（没有标签时）直接建标签；空白新标签页则把当前页转成目标类型 */
 function chooseKind(kind: ChatDockTabKind) {
   const active = props.tabs.find((t) => t.id === props.activeTabId)
@@ -776,6 +797,22 @@ defineExpose({ confirmLeaveActive })
 .dock-tab-back { margin-right: 2px; }
 .dock-tab-add:hover,
 .dock-tab-back:hover { opacity: 1; color: var(--fontActiveColor); background: color-mix(in srgb, var(--fontColor) 8%, transparent); }
+.dock-tab-schedules {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fontColor);
+  cursor: pointer;
+  font-size: 11px;
+  opacity: 0.82;
+}
+.dock-tab-schedules:hover { opacity: 1; color: var(--fontActiveColor); background: color-mix(in srgb, var(--fontColor) 8%, transparent); }
 
 /* 内容区 */
 .chat-dock-body {

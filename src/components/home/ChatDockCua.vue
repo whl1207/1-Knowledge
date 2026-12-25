@@ -1,5 +1,5 @@
 <template>
-  <div class="cua-panel">
+  <div class="cua-panel scoll">
     <div class="cua-head">
       <div class="cua-title"><i class="fa fa-desktop"></i><span>{{ zh ? '电脑操作' : 'Computer Use' }}</span></div>
       <button class="cua-icon-btn" :title="zh ? '刷新' : 'Refresh'" @click="load"><i class="fa fa-refresh" :class="{ 'fa-spin': loading }"></i></button>
